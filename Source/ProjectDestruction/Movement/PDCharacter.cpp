@@ -680,7 +680,7 @@ void APDCharacter::HandleRespawn()
 {
 	APlayerController* PlayerController = Cast<APlayerController>(GetController());
 	APDGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<APDGameMode>() : nullptr;
-	if (PlayerController != nullptr && GameMode != nullptr)
+	if (PlayerController != nullptr && GameMode != nullptr && GameMode->GetMatchPhase() != EPDMatchPhase::Ended)
 	{
 		GameMode->RespawnPlayer(PlayerController);
 	}

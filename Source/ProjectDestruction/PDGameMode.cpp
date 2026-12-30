@@ -8,6 +8,7 @@
 #include "Combat/PDThrowable.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerStart.h"
@@ -35,8 +36,8 @@ namespace
 	// Extra bots beyond the number of bot starts fan out sideways by this step (cm) so they do not stack.
 	constexpr float PDBotExtraSpawnSpacing = 120.f;
 
-	// Number of combat profiles in APDBotAIController::ConfigureArchetype (Rifle, SMG, LMG, Sniper).
-	constexpr int32 PDBotArchetypeCount = 4;
+	// Number of combat profiles in APDBotAIController::ConfigureArchetype (Rifle, SMG, LMG, Sniper, Rusher).
+	constexpr int32 PDBotArchetypeCount = 5;
 
 	// Save slot and GameUserSettings.ini [PD.Game] keys for stats and settings.
 	const TCHAR* const PDGameSaveSlotName = TEXT("PDGameSave");
@@ -44,6 +45,7 @@ namespace
 	const TCHAR* const PDBotCountKey = TEXT("BotCount");
 	const TCHAR* const PDDifficultyKey = TEXT("Difficulty");
 	const TCHAR* const PDDeveloperModeKey = TEXT("DeveloperMode");
+	const TCHAR* const PDGameModeKey = TEXT("GameMode");
 
 	// Weapon id of the six-shot grenade launcher (catalog slot 16). Developer Mode starts the player with it.
 	const TCHAR* const PDDevGrenadeLauncherId = TEXT("GL_PD_M32");
@@ -85,6 +87,11 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	LastMatchTimeSeconds = 0.f;
 	bNewBest = false;
 	PlayerKills = 0;
+	PlayerScore = 0;
+	DestructionCombo = 0;
+	ComboLastTime = -1000.0;
+	SurvivalWave = 1;
+	bSurvivalWavePending = false;
 
 	// Saved settings (pause menu): bot count for the next match and bot difficulty.
 	RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
@@ -102,6 +109,26 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	if (GConfig && GConfig->GetBool(PDGameSettingsSection, PDDeveloperModeKey, bLoadedDeveloperMode, GGameUserSettingsIni))
 	{
 		bDeveloperMode = bLoadedDeveloperMode;
+	}
+	int32 LoadedGameMode = static_cast<int32>(GameModeType);
+	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDGameModeKey, LoadedGameMode, GGameUserSettingsIni))
+	{
+		GameModeType = LoadedGameMode == 1 ? EPDGameModeType::Survival : EPDGameModeType::KillTarget;
+	}
+
+	// Optional map URL option: ?Mode=1 selects Survival for this run only (0 = KillTarget).
+	const FString ModeOption = UGameplayStatics::ParseOption(Options, TEXT("Mode"));
+	if (!ModeOption.IsEmpty())
+	{
+		GameModeType = FCString::Atoi(*ModeOption) == 1 ? EPDGameModeType::Survival : EPDGameModeType::KillTarget;
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: Mode option '%s' -> %s."), *ModeOption, IsSurvival() ? TEXT("Survival") : TEXT("KillTarget"));
+	}
+
+	// Optional map URL option: ?RestartTest=1 calls RestartMatch after 2 s and checks the saved bot count (test hook).
+	bRestartTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("RestartTest")) == TEXT("1");
+	if (bRestartTestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: RestartTest option on, restart in 2.0s."));
 	}
 
 	// Optional map URL option: ?Bots=N overrides TestBotCount for this session only (0 = no bots).
@@ -196,6 +223,11 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	{
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: BotShowcase option on, showcase bots will spawn in front of the player."));
 	}
+	bUITestEnabled = UGameplayStatics::ParseOption(Options, TEXT("UITest")) == TEXT("1");
+	if (bUITestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: UITest option on, UI screenshots will be saved."));
+	}
 
 	UE_LOG(LogPD, Log, TEXT("APDGameMode: init done, developer mode=%d."), bDeveloperMode ? 1 : 0);
 }
@@ -203,6 +235,11 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 void APDGameMode::StartPlay()
 {
 	Super::StartPlay();
+	if (bUITestEnabled)
+	{
+		// The UI test keeps running while the pause menu pauses the game.
+		SetTickableWhenPaused(true);
+	}
 	LoadStats();
 	SpawnTestBots();
 	SpawnVehicles();
@@ -284,6 +321,24 @@ void APDGameMode::StartPlay()
 		}), 2.f, false);
 	}
 
+	if (bRestartTestEnabled)
+	{
+		FTimerHandle RestartTestHandle;
+		GetWorldTimerManager().SetTimer(RestartTestHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			RestartMatch();
+			const int32 Expected = FMath::Clamp(RequestedBotCount, PDMinRequestedBots, PDMaxRequestedBots);
+			if (TestBotCount == Expected)
+			{
+				UE_LOG(LogPD, Log, TEXT("PDGameMode: RestartTest ok bots=%d."), TestBotCount);
+			}
+			else
+			{
+				UE_LOG(LogPD, Warning, TEXT("PDGameMode: RestartTest FAIL bots=%d expected=%d."), TestBotCount, Expected);
+			}
+		}), 2.f, false);
+	}
+
 	if (bWeaponsTestEnabled)
 	{
 		bWeaponsTestActive = true;
@@ -305,6 +360,20 @@ void APDGameMode::Tick(float DeltaSeconds)
 	UpdateVehicleTest(DeltaSeconds);
 	UpdateDevTest(DeltaSeconds);
 	UpdateBotShowcase(DeltaSeconds);
+	UpdateUITest(DeltaSeconds);
+
+	// Survival: the run ends when the player dies.
+	if (IsSurvival() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.5f)
+	{
+		if (const APDCharacter* PlayerChar = GetPlayerCharacter())
+		{
+			if (PlayerChar->IsDead())
+			{
+				UE_LOG(LogPD, Log, TEXT("PDGameMode: survival player died on wave %d."), SurvivalWave);
+				EndMatch();
+			}
+		}
+	}
 }
 
 void APDGameMode::UpdatePerfStats(float DeltaSeconds)
@@ -802,6 +871,7 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 		if (bCountForPlayer)
 		{
 			++PlayerKills;
+			PlayerScore += 100;
 			UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
 
 			// Kill reward: full reserve ammo back (also to the hidden driver while the player is in a vehicle).
@@ -814,10 +884,16 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			}
 
 			// Match loop: the killing blow that reaches the target ends the match (no more respawns).
-			if (PlayerKills >= MatchKillTarget)
+			if (!IsSurvival() && PlayerKills >= MatchKillTarget)
 			{
 				EndMatch();
 			}
+		}
+
+		if (IsSurvival())
+		{
+			// Survival: one timer respawns the whole wave after the last bot dies (see below).
+			continue;
 		}
 
 		// Respawn wave: same transform, same archetype, after BotRespawnDelay seconds (only while Playing).
@@ -828,6 +904,149 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			UE_LOG(LogPD, Verbose, TEXT("PDGameMode: bot slot %d respawns in %.1fs."), SlotIndex, Delay);
 		}
 	}
+
+	if (IsSurvival() && MatchPhase == EPDMatchPhase::Playing && !bSurvivalWavePending && BotSlots.Num() > 0)
+	{
+		bool bAnyAlive = false;
+		bool bAllCounted = true;
+		for (const FPDBotSlot& Slot : BotSlots)
+		{
+			if (!Slot.bCountedDead)
+			{
+				bAllCounted = false;
+			}
+			if (const APDCharacter* Bot = Slot.Pawn.Get())
+			{
+				if (IsValid(Bot) && !Bot->IsDead())
+				{
+					bAnyAlive = true;
+					break;
+				}
+			}
+		}
+		if (!bAnyAlive && bAllCounted)
+		{
+			bSurvivalWavePending = true;
+			World->GetTimerManager().SetTimer(SurvivalWaveTimer, FTimerDelegate::CreateWeakLambda(this, [this]() { StartNextSurvivalWave(); }), 3.f, false);
+			UE_LOG(LogPD, Log, TEXT("PDGameMode: survival wave %d cleared, next wave in 3.0s."), SurvivalWave);
+		}
+	}
+}
+
+void APDGameMode::StartNextSurvivalWave()
+{
+	if (MatchPhase != EPDMatchPhase::Playing || !IsSurvival())
+	{
+		bSurvivalWavePending = false;
+		return;
+	}
+	++SurvivalWave;
+	bSurvivalWavePending = true;
+	for (int32 SlotIndex = 0; SlotIndex < BotSlots.Num(); ++SlotIndex)
+	{
+		RespawnBotSlot(SlotIndex);
+	}
+	bSurvivalWavePending = false;
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: survival wave %d started (%d bots)."), SurvivalWave, BotSlots.Num());
+}
+
+int32 APDGameMode::GetComboCount() const
+{
+	const UWorld* World = GetWorld();
+	if (World == nullptr || DestructionCombo <= 0)
+	{
+		return 0;
+	}
+	return (World->GetTimeSeconds() - ComboLastTime) <= 3.0 ? DestructionCombo : 0;
+}
+
+void APDGameMode::NotifyDestruction(int32 Props, int32 Vehicles)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || MatchPhase != EPDMatchPhase::Playing || (Props <= 0 && Vehicles <= 0))
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	DestructionCombo = (Now - ComboLastTime) <= 3.0 ? FMath::Min(DestructionCombo + 1, 10) : 1;
+	ComboLastTime = Now;
+	PropsDestroyedTotal += Props;
+	VehiclesDestroyedTotal += Vehicles;
+	PlayerScore += (Props * 10 + Vehicles * 250) * DestructionCombo;
+	UE_LOG(LogPD, Verbose, TEXT("PDGameMode: destruction +%d props, +%d vehicles, combo x%d, score %d."), Props, Vehicles, DestructionCombo, PlayerScore);
+}
+
+int32 APDGameMode::DamageVehiclesInRadius(const FVector& Origin, float Radius, float Damage, AActor* Causer)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || Radius <= 0.f || Damage <= 0.f)
+	{
+		return 0;
+	}
+	int32 HitCount = 0;
+	for (TActorIterator<APDVehicle> It(World); It; ++It)
+	{
+		APDVehicle* Vehicle = *It;
+		if (!IsValid(Vehicle) || Vehicle->IsDestroyedVehicle() || Vehicle == Causer)
+		{
+			continue;
+		}
+		const float Dist = FVector::Dist(Vehicle->GetActorLocation(), Origin);
+		if (Dist > Radius)
+		{
+			continue;
+		}
+		const float Falloff = FMath::Lerp(1.f, 0.25f, FMath::Clamp(Dist / Radius, 0.f, 1.f));
+		UGameplayStatics::ApplyDamage(Vehicle, Damage * Falloff, nullptr, Causer, UDamageType::StaticClass());
+		++HitCount;
+	}
+	return HitCount;
+}
+
+int32 APDGameMode::GetBestKills() const
+{
+	return BestKillsByDifficulty[GetDifficultySlot()];
+}
+
+float APDGameMode::GetBestTimeSeconds() const
+{
+	return BestTimeByDifficulty[GetDifficultySlot()];
+}
+
+int32 APDGameMode::GetBestWave() const
+{
+	return BestWaveByDifficulty[GetDifficultySlot()];
+}
+
+int32 APDGameMode::GetBestScore() const
+{
+	return BestScoreByDifficulty[GetDifficultySlot()];
+}
+
+void APDGameMode::GetStatsLines(TArray<FString>& OutLines) const
+{
+	OutLines.Reset();
+	OutLines.Add(FString::Printf(TEXT("Matches  %d      Total kills  %d"), MatchesPlayed, TotalKills));
+	OutLines.Add(FString::Printf(TEXT("Props destroyed  %d      Vehicles destroyed  %d"), PropsDestroyedTotal, VehiclesDestroyedTotal));
+	OutLines.Add(TEXT(""));
+	static const TCHAR* const DifficultyNames[3] = { TEXT("Easy"), TEXT("Normal"), TEXT("Hard") };
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		const int32 Seconds = FMath::Max(0, FMath::FloorToInt(BestTimeByDifficulty[Index]));
+		OutLines.Add(FString::Printf(TEXT("%s:  best kills %d  (%d:%02d)   best wave %d   best score %d"),
+			DifficultyNames[Index], BestKillsByDifficulty[Index], Seconds / 60, Seconds % 60, BestWaveByDifficulty[Index], BestScoreByDifficulty[Index]));
+	}
+}
+
+void APDGameMode::SetGameModeType(EPDGameModeType NewType)
+{
+	GameModeType = NewType;
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSettingsSection, PDGameModeKey, static_cast<int32>(GameModeType), GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: game mode=%s (next match)"), IsSurvival() ? TEXT("Survival") : TEXT("KillTarget"));
 }
 
 void APDGameMode::RespawnBotSlot(int32 SlotIndex)
@@ -1167,6 +1386,104 @@ void APDGameMode::DestroyShowcaseBots()
 	ShowcaseBots.Reset();
 }
 
+void APDGameMode::UpdateUITest(float DeltaSeconds)
+{
+	if (!bUITestEnabled || UITestPhase >= 8)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APDPlayerController* PC = World ? Cast<APDPlayerController>(World->GetFirstPlayerController()) : nullptr;
+	if (PC == nullptr)
+	{
+		return;
+	}
+	auto RequestShot = [](const TCHAR* FileName)
+	{
+		const FString ShotPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots") / FileName);
+		FScreenshotRequest::RequestScreenshot(ShotPath, true, false);
+		UE_LOG(LogPD, Log, TEXT("PDUITest: screenshot requested %s"), FileName);
+	};
+	UITestTime += DeltaSeconds;
+	switch (UITestPhase)
+	{
+	case 0:
+		if (UITestTime < 1.5f)
+		{
+			break;
+		}
+		RequestShot(TEXT("PDUIHud.png"));
+		UITestTime = 0.f;
+		UITestPhase = 1;
+		break;
+	case 1:
+		if (UITestTime < 0.6f)
+		{
+			break;
+		}
+		PC->OpenPauseMenuForTest();
+		UITestTime = 0.f;
+		UITestPhase = 2;
+		break;
+	case 2:
+		if (UITestTime < 0.9f)
+		{
+			break;
+		}
+		RequestShot(TEXT("PDUIMenu.png"));
+		UITestTime = 0.f;
+		UITestPhase = 3;
+		break;
+	case 3:
+		if (UITestTime < 0.6f)
+		{
+			break;
+		}
+		PC->OpenStatsPageForTest();
+		UITestTime = 0.f;
+		UITestPhase = 4;
+		break;
+	case 4:
+		if (UITestTime < 0.9f)
+		{
+			break;
+		}
+		RequestShot(TEXT("PDUIStats.png"));
+		UITestTime = 0.f;
+		UITestPhase = 5;
+		break;
+	case 5:
+		// With ?KillTest=1 the cleared survival wave starts its next wave in this window before the match ends.
+		if (UITestTime < 1.6f)
+		{
+			break;
+		}
+		PC->ClosePauseMenuForTest();
+		EndMatch();
+		UITestTime = 0.f;
+		UITestPhase = 6;
+		break;
+	case 6:
+		if (UITestTime < 1.2f)
+		{
+			break;
+		}
+		RequestShot(TEXT("PDUIEnd.png"));
+		UITestTime = 0.f;
+		UITestPhase = 7;
+		break;
+	default:
+		if (UITestTime < 0.8f)
+		{
+			break;
+		}
+		UE_LOG(LogPD, Log, TEXT("PDUITest: done."));
+		UITestTime = 0.f;
+		UITestPhase = 8;
+		break;
+	}
+}
+
 void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 {
 	if (!bBotShowcaseEnabled || BotShowcasePhase >= 6)
@@ -1280,10 +1597,17 @@ void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 
 void APDGameMode::LoadStats()
 {
-	BestKills = 0;
-	BestTimeSeconds = 0.f;
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		BestKillsByDifficulty[Index] = 0;
+		BestTimeByDifficulty[Index] = 0.f;
+		BestWaveByDifficulty[Index] = 0;
+		BestScoreByDifficulty[Index] = 0;
+	}
 	TotalKills = 0;
 	MatchesPlayed = 0;
+	PropsDestroyedTotal = 0;
+	VehiclesDestroyedTotal = 0;
 	if (!UGameplayStatics::DoesSaveGameExist(PDGameSaveSlotName, 0))
 	{
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: no saved stats yet."));
@@ -1295,20 +1619,43 @@ void APDGameMode::LoadStats()
 		UE_LOG(LogPD, Warning, TEXT("PDGameMode: failed to load save slot %s."), PDGameSaveSlotName);
 		return;
 	}
-	BestKills = FMath::Max(0, Loaded->BestKills);
-	BestTimeSeconds = FMath::Max(0.f, Loaded->BestTimeSeconds);
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		BestKillsByDifficulty[Index] = FMath::Max(0, Loaded->BestKillsByDifficulty[Index]);
+		BestTimeByDifficulty[Index] = FMath::Max(0.f, Loaded->BestTimeByDifficulty[Index]);
+		BestWaveByDifficulty[Index] = FMath::Max(0, Loaded->BestWaveByDifficulty[Index]);
+		BestScoreByDifficulty[Index] = FMath::Max(0, Loaded->BestScoreByDifficulty[Index]);
+	}
+	// Old saves stored one global best: keep it as the Normal difficulty best.
+	if (BestKillsByDifficulty[0] == 0 && BestKillsByDifficulty[1] == 0 && BestKillsByDifficulty[2] == 0 && Loaded->BestKills > 0)
+	{
+		BestKillsByDifficulty[1] = Loaded->BestKills;
+		BestTimeByDifficulty[1] = FMath::Max(0.f, Loaded->BestTimeSeconds);
+	}
 	TotalKills = FMath::Max(0, Loaded->TotalKills);
 	MatchesPlayed = FMath::Max(0, Loaded->MatchesPlayed);
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: stats loaded best=%d besttime=%.1f total=%d matches=%d"), BestKills, BestTimeSeconds, TotalKills, MatchesPlayed);
+	PropsDestroyedTotal = FMath::Max(0, Loaded->PropsDestroyed);
+	VehiclesDestroyedTotal = FMath::Max(0, Loaded->VehiclesDestroyed);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: stats loaded best(Normal)=%d besttime(Normal)=%.1f total=%d matches=%d props=%d vehicles=%d"),
+		BestKillsByDifficulty[1], BestTimeByDifficulty[1], TotalKills, MatchesPlayed, PropsDestroyedTotal, VehiclesDestroyedTotal);
 }
 
 void APDGameMode::SaveStats() const
 {
 	UPDGameSave* SaveObject = NewObject<UPDGameSave>(GetTransientPackage());
-	SaveObject->BestKills = BestKills;
-	SaveObject->BestTimeSeconds = BestTimeSeconds;
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		SaveObject->BestKillsByDifficulty[Index] = BestKillsByDifficulty[Index];
+		SaveObject->BestTimeByDifficulty[Index] = BestTimeByDifficulty[Index];
+		SaveObject->BestWaveByDifficulty[Index] = BestWaveByDifficulty[Index];
+		SaveObject->BestScoreByDifficulty[Index] = BestScoreByDifficulty[Index];
+	}
+	SaveObject->BestKills = BestKillsByDifficulty[1];
+	SaveObject->BestTimeSeconds = BestTimeByDifficulty[1];
 	SaveObject->TotalKills = TotalKills;
 	SaveObject->MatchesPlayed = MatchesPlayed;
+	SaveObject->PropsDestroyed = PropsDestroyedTotal;
+	SaveObject->VehiclesDestroyed = VehiclesDestroyedTotal;
 	if (!UGameplayStatics::SaveGameToSlot(SaveObject, PDGameSaveSlotName, 0))
 	{
 		UE_LOG(LogPD, Warning, TEXT("PDGameMode: failed to save stats to slot %s."), PDGameSaveSlotName);
@@ -1322,33 +1669,56 @@ void APDGameMode::EndMatch()
 		return;
 	}
 	MatchPhase = EPDMatchPhase::Ended;
+	bSurvivalWavePending = false;
 	if (UWorld* World = GetWorld())
 	{
 		for (FPDBotSlot& Slot : BotSlots)
 		{
 			World->GetTimerManager().ClearTimer(Slot.RespawnTimer);
 		}
+		World->GetTimerManager().ClearTimer(SurvivalWaveTimer);
 	}
 	LastMatchTimeSeconds = MatchElapsedSeconds;
 
-	// Best run = most kills, then fastest time to that kill count.
-	const bool bFirstBest = BestKills <= 0;
-	const bool bMoreKills = PlayerKills > BestKills;
-	const bool bSameKillsFaster = PlayerKills == BestKills && (BestTimeSeconds <= 0.f || LastMatchTimeSeconds < BestTimeSeconds);
-	bNewBest = bFirstBest || bMoreKills || bSameKillsFaster;
-	if (bFirstBest || bMoreKills)
+	const int32 DifficultySlot = GetDifficultySlot();
+	bNewBest = false;
+	if (IsSurvival())
 	{
-		BestKills = PlayerKills;
-		BestTimeSeconds = LastMatchTimeSeconds;
+		// Survival best = highest wave reached on this difficulty.
+		if (SurvivalWave > BestWaveByDifficulty[DifficultySlot])
+		{
+			BestWaveByDifficulty[DifficultySlot] = SurvivalWave;
+			bNewBest = true;
+		}
 	}
-	else if (bSameKillsFaster)
+	else
 	{
-		BestTimeSeconds = LastMatchTimeSeconds;
+		// Best run = most kills, then fastest time to that kill count (per difficulty).
+		const int32 BestKills = BestKillsByDifficulty[DifficultySlot];
+		const float BestTime = BestTimeByDifficulty[DifficultySlot];
+		const bool bFirstBest = BestKills <= 0;
+		const bool bMoreKills = PlayerKills > BestKills;
+		const bool bSameKillsFaster = PlayerKills == BestKills && (BestTime <= 0.f || LastMatchTimeSeconds < BestTime);
+		bNewBest = bFirstBest || bMoreKills || bSameKillsFaster;
+		if (bFirstBest || bMoreKills)
+		{
+			BestKillsByDifficulty[DifficultySlot] = PlayerKills;
+			BestTimeByDifficulty[DifficultySlot] = LastMatchTimeSeconds;
+		}
+		else if (bSameKillsFaster)
+		{
+			BestTimeByDifficulty[DifficultySlot] = LastMatchTimeSeconds;
+		}
+	}
+	if (PlayerScore > BestScoreByDifficulty[DifficultySlot])
+	{
+		BestScoreByDifficulty[DifficultySlot] = PlayerScore;
 	}
 	TotalKills += PlayerKills;
 	++MatchesPlayed;
 	SaveStats();
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended kills=%d time=%.1f newbest=%d"), PlayerKills, LastMatchTimeSeconds, bNewBest ? 1 : 0);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended mode=%s kills=%d wave=%d score=%d time=%.1f newbest=%d"),
+		IsSurvival() ? TEXT("survival") : TEXT("killtarget"), PlayerKills, SurvivalWave, PlayerScore, LastMatchTimeSeconds, bNewBest ? 1 : 0);
 }
 
 void APDGameMode::RestartMatch()
@@ -1403,6 +1773,12 @@ void APDGameMode::RestartMatch()
 		}
 	}
 	PlayerKills = 0;
+	PlayerScore = 0;
+	DestructionCombo = 0;
+	ComboLastTime = -1000.0;
+	SurvivalWave = 1;
+	bSurvivalWavePending = false;
+	World->GetTimerManager().ClearTimer(SurvivalWaveTimer);
 	MatchElapsedSeconds = 0.f;
 	LastMatchTimeSeconds = 0.f;
 	bNewBest = false;
@@ -1412,7 +1788,7 @@ void APDGameMode::RestartMatch()
 
 	SpawnVehicles();
 	SpawnTestBots();
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d"), TestBotCount);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d requested=%d mode=%s"), TestBotCount, RequestedBotCount, IsSurvival() ? TEXT("survival") : TEXT("killtarget"));
 }
 
 void APDGameMode::UpdateVehicleTest(float DeltaSeconds)

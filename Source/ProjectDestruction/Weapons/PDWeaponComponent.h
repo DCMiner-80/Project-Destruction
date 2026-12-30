@@ -38,6 +38,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
 	void StartFire();
 
+	/** Sets the hip (no-ADS) field of view in degrees (50..130); the weapon tick lerps the camera to it. */
+	void SetHipFieldOfView(float NewHipFOV);
+
 	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
 	void StopFire();
 

@@ -11,6 +11,7 @@
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PDCoreTypes.h"
+#include "PDGameMode.h"
 #include "ProjectDestruction.h"
 #include "TimerManager.h"
 
@@ -380,9 +381,17 @@ void APDThrowable::Explode()
 
 	// Budgeted destruction: the pump removes the queued props over several frames.
 	const int32 DestroyedProps = FPDFX::QueueDestructiblesInRadius(World, Center, Radius, PropDestroyMaxExtent, nullptr);
+	// Grenades and sticky mines also hurt vehicles and feed the destruction score.
+	APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+	const int32 DamagedVehicles = GameMode ? GameMode->DamageVehiclesInRadius(Center, Radius, BaseDamage * 0.75f, this) : 0;
+	if (GameMode != nullptr)
+	{
+		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
+		GameMode->NotifyDestruction(DestroyedProps, 0);
+	}
 	FPDFX::SpawnExplosion(World, Center + FVector(0.f, 0.f, 25.f), Radius, bFrag ? FLinearColor(1.f, 0.55f, 0.16f, 1.f) : FLinearColor(1.f, 0.38f, 0.12f, 1.f));
 	FPDFX::ShakeLocalPlayers(World, Center, Radius * 2.4f, 5.f);
 
-	UE_LOG(LogPD, Log, TEXT("PDThrowable: %s exploded at (%.0f,%.0f,%.0f) radius=%.0f damage=%.0f damagedPawns=%d killedPawns=%d destroyedProps=%d"),
-		bFrag ? TEXT("frag") : TEXT("sticky_mine"), Center.X, Center.Y, Center.Z, Radius, BaseDamage, DamagedPawns, KilledPawns, DestroyedProps);
+	UE_LOG(LogPD, Log, TEXT("PDThrowable: %s exploded at (%.0f,%.0f,%.0f) radius=%.0f damage=%.0f damagedPawns=%d killedPawns=%d destroyedProps=%d damagedVehicles=%d"),
+		bFrag ? TEXT("frag") : TEXT("sticky_mine"), Center.X, Center.Y, Center.Z, Radius, BaseDamage, DamagedPawns, KilledPawns, DestroyedProps, DamagedVehicles);
 }

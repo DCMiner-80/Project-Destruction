@@ -27,6 +27,14 @@ enum class EPDMatchPhase : uint8
 	Ended
 };
 
+/** Match type: KillTarget (first to the kill target) or Survival (endless bot waves until the player dies). */
+UENUM(BlueprintType)
+enum class EPDGameModeType : uint8
+{
+	KillTarget = 0,
+	Survival = 1
+};
+
 /** One bot owned by the game mode: spawn transform, archetype and live pawn (for respawn waves). Plain C++ data. */
 struct FPDBotSlot
 {
@@ -106,6 +114,39 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Game")
 	int32 GetPlayerKills() const { return PlayerKills; }
 
+	/** Score this match: kills, destroyed props and vehicles, with a combo multiplier up to x10. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetPlayerScore() const { return PlayerScore; }
+
+	/** Current destruction combo (1..10) while its 3 s window is open, else 0. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetComboCount() const;
+
+	/** Match type: KillTarget or Survival. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	EPDGameModeType GetGameModeType() const { return GameModeType; }
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	bool IsSurvival() const { return GameModeType == EPDGameModeType::Survival; }
+
+	/** Current survival wave (0 in kill-target mode). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetSurvivalWave() const { return GameModeType == EPDGameModeType::Survival ? SurvivalWave : 0; }
+
+	/** Best survival wave for the current difficulty. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetBestWave() const;
+
+	/** Best score for the current difficulty. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetBestScore() const;
+
+	/** Adds score for destroyed props / destroyed vehicles with a 3 s combo multiplier (max x10). Destroyed vehicles are reported by DestroyVehicle only, so a blast that kills a vehicle does not score it twice. */
+	void NotifyDestruction(int32 Props, int32 Vehicles);
+
+	/** Damages every intact vehicle within Radius of Origin with linear falloff 1.0 -> 0.25. Returns the number hit. */
+	int32 DamageVehiclesInRadius(const FVector& Origin, float Radius, float Damage, AActor* Causer);
+
 	// ---- Match loop ----
 
 	/** Current match phase (Playing or Ended). */
@@ -131,10 +172,10 @@ public:
 	// ---- Saved stats (UPDGameSave) ----
 
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
-	int32 GetBestKills() const { return BestKills; }
+	int32 GetBestKills() const;
 
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
-	float GetBestTimeSeconds() const { return BestTimeSeconds; }
+	float GetBestTimeSeconds() const;
 
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	int32 GetTotalKills() const { return TotalKills; }
@@ -157,6 +198,13 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "PD|Settings")
 	int32 GetRequestedBotCount() const { return RequestedBotCount; }
+
+	/** Sets the match type for the next match or restart, saves it to GameUserSettings.ini [PD.Game] GameMode and logs it. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
+	void SetGameModeType(EPDGameModeType NewType);
+
+	/** Fills the stats page lines: totals, bests per difficulty, best score, destroyed props and vehicles. */
+	void GetStatsLines(TArray<FString>& OutLines) const;
 
 	/** Sets the bot count used by the next match or restart (1..8), saves it to GameUserSettings.ini [PD.Game] BotCount and logs it. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
@@ -212,6 +260,9 @@ public:
 	/** Map URL option ?BotShowcase=1: spawns a lineup of showcase bots in front of the player, saves two screenshots, then removes the bots again. Test hook. */
 	bool bBotShowcaseEnabled = false;
 
+	/** Map URL option ?RestartTest=1: calls RestartMatch 2 s after StartPlay and logs whether the saved bot count was used. Test hook. */
+	bool bRestartTestEnabled = false;
+
 	/** Bot pawn class (Blueprint subclass of APDCharacter with a mesh and bot tuning). */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game")
 	TSubclassOf<APDCharacter> BotClass;
@@ -236,6 +287,9 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
 	float BotSpawnZOffset = 100.f;
 
+	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). Also used by the vehicle self-test. */
+	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex);
+
 private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<APawn>> SpawnedBots;
@@ -252,9 +306,6 @@ private:
 
 	/** The player character: the possessed pawn, or the hidden driver while the player drives or flies a vehicle. Null when the player has no character. */
 	APDCharacter* GetPlayerCharacter() const;
-
-	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). */
-	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex);
 
 	/** Respawns the bot of one slot after its death timer expired. Does nothing after the match ended. */
 	void RespawnBotSlot(int32 SlotIndex);
@@ -280,16 +331,25 @@ private:
 	/** ?BotShowcase=1: spawns the showcase lineup, saves a lineup screenshot and a close-up screenshot, then removes the bots. */
 	void UpdateBotShowcase(float DeltaSeconds);
 
+	/** ?UITest=1: opens the pause menu, the stats page and the end screen one after the other and saves a UI screenshot for each (Saved/Screenshots/PDUI*.png). */
+	void UpdateUITest(float DeltaSeconds);
+
 	/** Spawns one showcase bot per archetype in front of the player, facing it. No AI controller. Returns the count. */
 	int32 SpawnBotShowcase();
 
 	/** Destroys all showcase bots and clears the list. */
 	void DestroyShowcaseBots();
 
+	/** Starts the next survival wave: respawns every bot slot and increments SurvivalWave. */
+	void StartNextSurvivalWave();
+
+	/** Difficulty index 0..2 of the current Difficulty setting. */
+	int32 GetDifficultySlot() const { return FMath::Clamp(static_cast<int32>(Difficulty), 0, 2); }
+
 	/** Finishes the match (Ended), clears bot respawn timers, updates and saves stats, logs the result. */
 	void EndMatch();
 
-	/** Loads BestKills / BestTimeSeconds / TotalKills / MatchesPlayed from the save slot. */
+	/** Loads the saved stats from the save slot. */
 	void LoadStats();
 
 	/** Writes the cached stats to the save slot "PDGameSave". */
@@ -311,12 +371,27 @@ private:
 	EPDDifficulty Difficulty = EPDDifficulty::Normal;
 	int32 RequestedBotCount = 4;
 	bool bDeveloperMode = false;
+	EPDGameModeType GameModeType = EPDGameModeType::KillTarget;
+
+	// Match type state.
+	int32 SurvivalWave = 1;
+	bool bSurvivalWavePending = false;
+	FTimerHandle SurvivalWaveTimer;
+
+	// Score and destruction combo (3 s window, multiplier 1..10).
+	int32 PlayerScore = 0;
+	int32 DestructionCombo = 0;
+	double ComboLastTime = -1000.0;
 
 	// Cached save data (UPDGameSave).
-	int32 BestKills = 0;
-	float BestTimeSeconds = 0.f;
+	int32 BestKillsByDifficulty[3] = { 0, 0, 0 };
+	float BestTimeByDifficulty[3] = { 0.f, 0.f, 0.f };
+	int32 BestWaveByDifficulty[3] = { 0, 0, 0 };
+	int32 BestScoreByDifficulty[3] = { 0, 0, 0 };
 	int32 TotalKills = 0;
 	int32 MatchesPlayed = 0;
+	int32 PropsDestroyedTotal = 0;
+	int32 VehiclesDestroyedTotal = 0;
 
 	// ?VehicleTest=1 state.
 	float VehicleTestTime = 0.f;
@@ -334,6 +409,11 @@ private:
 	// ?BotShowcase=1 state.
 	float BotShowcaseTime = 0.f;
 	int32 BotShowcasePhase = 0;
+
+	// ?UITest=1 hook state: HUD, pause menu, stats page and end screen screenshots.
+	bool bUITestEnabled = false;
+	float UITestTime = 0.f;
+	int32 UITestPhase = 0;
 	TArray<TWeakObjectPtr<APDCharacter>> ShowcaseBots;
 
 	// Perf window accumulators (reported every 5 s).

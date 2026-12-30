@@ -50,6 +50,9 @@ public:
 	/** Forces one HUD repaint (used by the pause menu, whose world timers are stopped while paused). */
 	void RequestRepaint();
 
+	/** Short hit marker for the tank cannon (white = hit, red = killed). */
+	void ShowVehicleHitMarker(bool bKilled);
+
 	// ---- Blueprint events (implement in Widget Blueprint; no tick) ----
 
 	UFUNCTION(BlueprintImplementableEvent, Category = "PD|HUD")

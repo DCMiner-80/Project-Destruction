@@ -11,6 +11,7 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
+#include "Vehicles/PDVehicle.h"
 
 UBTTask_PDFireAtTarget::UBTTask_PDFireAtTarget()
 {
@@ -62,6 +63,11 @@ EBTNodeResult::Type UBTTask_PDFireAtTarget::ExecuteTask(UBehaviorTreeComponent& 
 		if (BotAI->IsMatchEnded())
 		{
 			// Match is over: hold fire and go straight to the pause node.
+			return EBTNodeResult::Succeeded;
+		}
+		if (BotAI->IsMelee())
+		{
+			// Melee Rushers never fire: the controller steers them and applies the close-range hit.
 			return EBTNodeResult::Succeeded;
 		}
 	}
@@ -178,8 +184,19 @@ EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent&
 		}
 	}
 
+	// The hidden player character is inside a vehicle: shoot the vehicle pawn instead.
+	if (Target->IsHidden())
+	{
+		return EPDFireShotResult::Failed;
+	}
+
 	const FVector Start = Pawn->GetPawnViewLocation();
-	const FVector AimPoint = Target->GetActorLocation() + FVector(0.f, 0.f, AimHeightOffset);
+	FVector AimPoint = Target->GetActorLocation() + FVector(0.f, 0.f, AimHeightOffset);
+	if (Cast<APDVehicle>(Target) != nullptr)
+	{
+		// Vehicle root sits on the road: aim at the hull centre, not the wheels.
+		AimPoint.Z += 55.f;
+	}
 
 	// Too far away: this burst ends quietly (the bullet would expire before it could reach the target anyway).
 	if (FVector::Dist(Start, AimPoint) > MaxRange)

@@ -12,6 +12,7 @@
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "PDGameMode.h"
 #include "ProjectDestruction.h"
 #include "Weapons/PDWeaponComponent.h"
 
@@ -281,6 +282,14 @@ void APDBullet::HandleExplosiveHit(const FHitResult& Hit)
 
 	// Budgeted destruction: the pump removes the queued props over several frames.
 	const int32 DestroyedProps = FPDFX::QueueDestructiblesInRadius(World, ExplosionPoint, Radius, 300.f, Shooter.Get());
+	// Explosive rounds also hurt vehicles and feed the destruction score.
+	APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+	const int32 DamagedVehicles = GameMode ? GameMode->DamageVehiclesInRadius(ExplosionPoint, Radius, Params.ExplosionDamage * 0.75f, Shooter.Get()) : 0;
+	if (GameMode != nullptr)
+	{
+		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
+		GameMode->NotifyDestruction(DestroyedProps, 0);
+	}
 	FPDFX::SpawnExplosion(World, ExplosionPoint + Hit.ImpactNormal * 20.f, Radius, Params.ImpactColor);
 	FPDFX::ShakeLocalPlayers(World, ExplosionPoint, Radius * 2.2f, 5.f);
 
@@ -291,8 +300,8 @@ void APDBullet::HandleExplosiveHit(const FHitResult& Hit)
 	}
 
 	const float FlightTime = World->GetTimeSeconds() - StartTime;
-	UE_LOG(LogPD, Log, TEXT("PDBullet: explosive hit on %s at (%.0f,%.0f,%.0f) radius=%.0f damaged=%d killed=%d props=%d flight=%.3fs"),
-		*HitActor->GetName(), ExplosionPoint.X, ExplosionPoint.Y, ExplosionPoint.Z, Radius, DamagedPawns, KilledPawns, DestroyedProps, FlightTime);
+	UE_LOG(LogPD, Log, TEXT("PDBullet: explosive hit on %s at (%.0f,%.0f,%.0f) radius=%.0f damaged=%d killed=%d props=%d vehicles=%d flight=%.3fs"),
+		*HitActor->GetName(), ExplosionPoint.X, ExplosionPoint.Y, ExplosionPoint.Z, Radius, DamagedPawns, KilledPawns, DestroyedProps, DamagedVehicles, FlightTime);
 
 	Destroy();
 }

@@ -27,6 +27,7 @@
 #include "Perception/AISenseConfig_Sight.h"
 #include "Perception/AISense_Sight.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Vehicles/PDVehicle.h"
 
 const FName APDBotAIController::TargetActorKey(TEXT("TargetActor"));
 const FName APDBotAIController::StrafePointKey(TEXT("StrafePoint"));
@@ -260,6 +261,12 @@ void APDBotAIController::Tick(float DeltaSeconds)
 		return;
 	}
 
+	// Melee Rusher: steer at the target and hit it up close (no firing).
+	if (IsMelee())
+	{
+		UpdateMelee(ControlledPawn, DeltaSeconds);
+	}
+
 	// React to threats (short-fuse throwables, incoming MOAB bombers) before any other movement logic.
 	UpdateThreatReaction(ControlledPawn, DeltaSeconds);
 
@@ -419,9 +426,84 @@ AActor* APDBotAIController::GetTargetActor()
 	return BlackboardComp ? Cast<AActor>(BlackboardComp->GetValueAsObject(TargetActorKey)) : nullptr;
 }
 
+void APDBotAIController::UpdateMelee(APawn* ControlledPawn, float DeltaSeconds)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || ControlledPawn == nullptr)
+	{
+		StopDirectMove();
+		return;
+	}
+	AActor* Target = GetTargetActor();
+	if (!IsValid(Target))
+	{
+		// The Rusher does not wait for sight: it goes for the player pawn (on foot or inside a driven vehicle).
+		APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0);
+		const APDVehicle* PlayerVehicle = Cast<APDVehicle>(PlayerPawn);
+		if (PlayerPawn != nullptr && PlayerPawn != GetPawn() && !(PlayerVehicle != nullptr && PlayerVehicle->IsDestroyedVehicle()))
+		{
+			SetTargetActor(PlayerPawn);
+			Target = PlayerPawn;
+		}
+	}
+	if (!IsValid(Target))
+	{
+		StopDirectMove();
+		return;
+	}
+	if (const UPDHealthComponent* TargetHealth = Target->FindComponentByClass<UPDHealthComponent>())
+	{
+		if (TargetHealth->IsDead())
+		{
+			StopDirectMove();
+			return;
+		}
+	}
+	const FVector PawnLocation = ControlledPawn->GetActorLocation();
+	const FVector TargetLocation = Target->GetActorLocation();
+	const float Dist2D = FVector::Dist2D(PawnLocation, TargetLocation);
+	MeleePathRetry -= DeltaSeconds;
+	if (Dist2D > 120.f && !bDirectMoving)
+	{
+		const UPathFollowingComponent* MeleePath = GetPathFollowingComponent();
+		const bool bPathIdle = MeleePath == nullptr || MeleePath->GetStatus() == EPathFollowingStatus::Idle;
+		if (bPathIdle)
+		{
+			if (!StartDirectMove(TargetLocation, 60.f) && MeleePathRetry <= 0.f)
+			{
+				// Direct line blocked (wall, cover): take the navmesh path instead.
+				MeleePathRetry = 0.5f;
+				MoveToLocation(TargetLocation, 80.f, true, true, false, true, nullptr, true);
+			}
+		}
+	}
+	if (Dist2D <= MeleeRange)
+	{
+		const double Now = World->GetTimeSeconds();
+		if (Now - LastMeleeTime < MeleeInterval)
+		{
+			return;
+		}
+		LastMeleeTime = Now;
+		if (UPDHealthComponent* Health = Target->FindComponentByClass<UPDHealthComponent>())
+		{
+			if (!Health->IsDead())
+			{
+				Health->ApplyDirectDamage(MeleeDamage, TargetLocation, ControlledPawn);
+				UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s melee hit on %s for %.0f."), *GetNameSafe(this), *GetNameSafe(Target), MeleeDamage);
+			}
+		}
+		else if (APDVehicle* Vehicle = Cast<APDVehicle>(Target))
+		{
+			Vehicle->ApplyVehicleDamage(MeleeDamage * 2.f, TargetLocation, FVector::ZeroVector);
+			UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s melee hit on vehicle %s for %.0f."), *GetNameSafe(this), *GetNameSafe(Target), MeleeDamage * 2.f);
+		}
+	}
+}
+
 void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
 {
-	ArchetypeIndex = ((InArchetypeIndex % 4) + 4) % 4;
+	ArchetypeIndex = ((InArchetypeIndex % 5) + 5) % 5;
 
 	ArchetypeDamage = 8.f;
 	ArchetypeShots = 3;
@@ -440,9 +522,13 @@ void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
 	case 3:
 		ArchetypeDamage = 16.f; ArchetypeShots = 1; ArchetypeInterval = 1.0f; ArchetypeRange = 6000.f; ArchetypeWalkSpeed = 210.f; ArchetypeName = TEXT("Sniper");
 		break;
+	case 4:
+		ArchetypeDamage = MeleeDamage; ArchetypeShots = 1; ArchetypeInterval = MeleeInterval; ArchetypeRange = MeleeRange; ArchetypeWalkSpeed = 440.f; ArchetypeName = TEXT("Rusher");
+		break;
 	default:
 		break;
 	}
+	FlankSide = ((GetUniqueID() % 2) == 0) ? 1.f : -1.f;
 
 	// If possession has not built the runtime tree yet, BuildRuntimeBehaviorTree applies the profile later.
 	const int32 TasksUpdated = ApplyArchetypeToTasks();
@@ -560,6 +646,8 @@ void APDBotAIController::RefreshDifficulty()
 	float PauseMult = 1.f;
 	ReadDifficultyScale(ReactionMult, SpreadMult, DamageMult, PauseMult);
 	DifficultySpreadMultiplier = SpreadMult;
+	MeleeDamage = 12.f * DamageMult;
+	MeleeInterval = 0.8f * PauseMult;
 
 	UBTTask_PDFireAtTarget* Tasks[2] = { FireTask.Get(), FallbackFireTask.Get() };
 	for (UBTTask_PDFireAtTarget* Task : Tasks)
@@ -617,6 +705,8 @@ float APDBotAIController::GetBotAimSpreadDegrees() const
 	}
 	return BaseSpread * DifficultySpreadMultiplier;
 }
+
+// (Melee Rusher profile: no shots; UpdateMelee steers the bot and applies the hit damage.)
 
 void APDBotAIController::HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal)
 {

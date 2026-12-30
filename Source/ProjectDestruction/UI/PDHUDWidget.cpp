@@ -14,6 +14,7 @@
 #include "Rendering/SlateRenderer.h"
 #include "Styling/CoreStyle.h"
 #include "TimerManager.h"
+#include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
 namespace
@@ -304,6 +305,33 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			}
 		}
 
+		// Tank reticle: aim circle, a pitch tick that rises with the cannon (-12..+25 degrees) and the pitch value.
+		const APDVehicle* TankPawn = PDController ? Cast<APDVehicle>(PDController->GetPawn()) : nullptr;
+		if (TankPawn != nullptr && TankPawn->IsTank() && !TankPawn->IsDestroyedVehicle())
+		{
+			const float PitchDeg = TankPawn->GetCannonPitch();
+			const float Radius = 34.f * UIScale;
+			const FLinearColor ReticleColor = bHUDReloading ? FLinearColor(1.f, 1.f, 1.f, 0.55f) : HUDColorWhite;
+			TArray<FVector2f> CirclePoints;
+			const int32 Segments = 24;
+			CirclePoints.Reserve(Segments + 1);
+			for (int32 Index = 0; Index <= Segments; ++Index)
+			{
+				const float Angle = (2.f * PI * Index) / Segments;
+				CirclePoints.Add(FVector2f(Center.X + FMath::Cos(Angle) * Radius, Center.Y + FMath::Sin(Angle) * Radius));
+			}
+			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2 + PaintLayerOffset, AllottedGeometry.ToPaintGeometry(), CirclePoints, ESlateDrawEffect::None, HUDColorShadow, true, FMath::Max(3.5f * UIScale, 3.f));
+			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2 + PaintLayerOffset, AllottedGeometry.ToPaintGeometry(), CirclePoints, ESlateDrawEffect::None, ReticleColor, true, FMath::Max(1.75f * UIScale, 1.5f));
+			const float TickY = Center.Y - Radius - 8.f * UIScale - PitchDeg * 1.4f * UIScale;
+			const FVector2f TickA(Center.X - 10.f * UIScale, TickY);
+			const FVector2f TickB(Center.X + 10.f * UIScale, TickY);
+			DrawLine(TickA, TickB, HUDColorShadow, FMath::Max(4.f * UIScale, 3.f));
+			DrawLine(TickA, TickB, HUDColorReload, FMath::Max(2.5f * UIScale, 2.f));
+			const FString PitchText = FString::Printf(TEXT("CANNON  %+d deg   LMB FIRE"), FMath::RoundToInt(PitchDeg));
+			const FVector2f PitchSize = MeasureText(PitchText, SmallFont);
+			DrawTextShadowed(PitchText, Center.X - PitchSize.X * 0.5f, Center.Y + (bHUDReloading ? 80.f : 56.f) * UIScale, SmallFont, HUDColorReload);
+		}
+
 		if (bHUDReloading)
 		{
 			const FString ReloadText(TEXT("RELOADING"));
@@ -387,6 +415,9 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 	const int32 KillTarget = GameMode ? GameMode->GetMatchKillTarget() : 0;
 	const EPDMatchPhase MatchPhase = GameMode ? GameMode->GetMatchPhase() : EPDMatchPhase::Playing;
 	const float MatchElapsed = GameMode ? GameMode->GetMatchElapsedSeconds() : 0.f;
+	const int32 PlayerScore = GameMode ? GameMode->GetPlayerScore() : 0;
+	const bool bSurvivalMode = GameMode != nullptr && GameMode->IsSurvival();
+	const int32 SurvivalWave = GameMode ? GameMode->GetSurvivalWave() : 0;
 
 	// ---- Weapon name and slot (above the ammo counter) ----
 	{
@@ -397,9 +428,11 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 
 		// Match status sits right above the weapon name, right-aligned: kills toward the target and elapsed time.
 		const int32 MatchSeconds = FMath::Max(0, FMath::FloorToInt(MatchElapsed));
-		const FString KillsText = KillTarget > 0
-			? FString::Printf(TEXT("KILLS  %d / %d    TIME  %d:%02d"), PlayerKills, KillTarget, MatchSeconds / 60, MatchSeconds % 60)
-			: FString::Printf(TEXT("KILLS  %d    TIME  %d:%02d"), PlayerKills, MatchSeconds / 60, MatchSeconds % 60);
+		const FString KillsText = bSurvivalMode
+			? FString::Printf(TEXT("KILLS  %d    WAVE  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, SurvivalWave, PlayerScore, MatchSeconds / 60, MatchSeconds % 60)
+			: (KillTarget > 0
+				? FString::Printf(TEXT("KILLS  %d / %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, KillTarget, PlayerScore, MatchSeconds / 60, MatchSeconds % 60)
+				: FString::Printf(TEXT("KILLS  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, PlayerScore, MatchSeconds / 60, MatchSeconds % 60));
 		const FVector2f KillsSize = MeasureText(KillsText, SmallFont);
 		DrawTextShadowed(KillsText, RightX - KillsSize.X, LocalSize.Y - 132.f * UIScale, SmallFont, PlayerKills > 0 ? HUDColorWhite : HUDColorDim);
 
@@ -460,31 +493,46 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		};
 
 		float EndY = LocalSize.Y * 0.22f;
-		DrawEndCentered(TEXT("MATCH COMPLETE"), EndY, EndTitleFont, EndGold);
+		DrawEndCentered(bSurvivalMode ? TEXT("SURVIVAL OVER") : TEXT("MATCH COMPLETE"), EndY, EndTitleFont, EndGold);
 		EndY += MeasureText(TEXT("MATCH COMPLETE"), EndTitleFont).Y + 24.f * UIScale;
 
 		const int32 LastTime = FMath::Max(0, FMath::FloorToInt(GameMode->GetLastMatchTimeSeconds()));
-		DrawEndCentered(KillTarget > 0
-			? FString::Printf(TEXT("Kills  %d / %d"), PlayerKills, KillTarget)
-			: FString::Printf(TEXT("Kills  %d"), PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		if (bSurvivalMode)
+		{
+			DrawEndCentered(FString::Printf(TEXT("Wave  %d    Kills  %d"), SurvivalWave, PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		}
+		else
+		{
+			DrawEndCentered(KillTarget > 0
+				? FString::Printf(TEXT("Kills  %d / %d"), PlayerKills, KillTarget)
+				: FString::Printf(TEXT("Kills  %d"), PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		}
 		EndY += 38.f * UIScale;
-		DrawEndCentered(FString::Printf(TEXT("Time  %d:%02d"), LastTime / 60, LastTime % 60), EndY, EndRowFont, HUDColorWhite);
+		DrawEndCentered(FString::Printf(TEXT("Score  %d    Time  %d:%02d"), PlayerScore, LastTime / 60, LastTime % 60), EndY, EndRowFont, HUDColorWhite);
 		EndY += 38.f * UIScale;
 		if (GameMode->WasNewBest())
 		{
 			DrawEndCentered(TEXT("NEW BEST!"), EndY, EndRowFont, EndGold);
 			EndY += 38.f * UIScale;
 		}
-		DrawEndCentered(FString::Printf(TEXT("Best kills  %d"), GameMode->GetBestKills()), EndY, EndRowFont, HUDColorDim);
-		EndY += 38.f * UIScale;
-		const float BestTime = GameMode->GetBestTimeSeconds();
-		if (BestTime > 0.f)
+		if (bSurvivalMode)
 		{
-			const int32 BestSeconds = FMath::Max(0, FMath::FloorToInt(BestTime));
-			DrawEndCentered(FString::Printf(TEXT("Best time  %d:%02d"), BestSeconds / 60, BestSeconds % 60), EndY, EndRowFont, HUDColorDim);
+			DrawEndCentered(FString::Printf(TEXT("Best wave  %d"), GameMode->GetBestWave()), EndY, EndRowFont, HUDColorDim);
 			EndY += 38.f * UIScale;
 		}
-		DrawEndCentered(FString::Printf(TEXT("Total kills  %d"), GameMode->GetTotalKills()), EndY, EndRowFont, HUDColorDim);
+		else
+		{
+			DrawEndCentered(FString::Printf(TEXT("Best kills  %d"), GameMode->GetBestKills()), EndY, EndRowFont, HUDColorDim);
+			EndY += 38.f * UIScale;
+			const float BestTime = GameMode->GetBestTimeSeconds();
+			if (BestTime > 0.f)
+			{
+				const int32 BestSeconds = FMath::Max(0, FMath::FloorToInt(BestTime));
+				DrawEndCentered(FString::Printf(TEXT("Best time  %d:%02d"), BestSeconds / 60, BestSeconds % 60), EndY, EndRowFont, HUDColorDim);
+				EndY += 38.f * UIScale;
+			}
+		}
+		DrawEndCentered(FString::Printf(TEXT("Best score  %d    Total kills  %d"), GameMode->GetBestScore(), GameMode->GetTotalKills()), EndY, EndRowFont, HUDColorDim);
 		EndY += 54.f * UIScale;
 		DrawEndCentered(TEXT("Press R to restart"), EndY, SmallFont, HUDColorReload);
 	}
@@ -505,21 +553,50 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			DrawTextShadowed(Text, Center.X - Size.X * 0.5f, Y, Font, Color);
 		};
 
-		float MenuY = LocalSize.Y * 0.17f;
-		DrawMenuCentered(TEXT("PAUSED"), MenuY, MenuTitleFont, HUDColorWhite);
-		MenuY += MeasureText(TEXT("PAUSED"), MenuTitleFont).Y + 26.f * UIScale;
-
-		const TArray<FString>& MenuLines = PDController->GetPauseMenuLines();
-		const int32 SelectedRow = PDController->GetPauseMenuItem();
-		for (int32 Row = 0; Row < MenuLines.Num(); ++Row)
+		const float MenuY = LocalSize.Y * 0.17f;
+		if (PDController->IsStatsPageOpen() && GameMode != nullptr)
 		{
-			const bool bSelected = Row == SelectedRow;
-			const FString RowText = bSelected ? FString::Printf(TEXT(">  %s  <"), *MenuLines[Row]) : MenuLines[Row];
-			DrawMenuCentered(RowText, MenuY, MenuRowFont, bSelected ? MenuSelected : HUDColorWhite);
-			MenuY += 40.f * UIScale;
+			// Stats page (opened with the Show Stats row; any key returns to the menu): drawn instead of the menu rows.
+			PaintLayerOffset = 8;
+			DrawBox(0.f, 0.f, LocalSize.X, LocalSize.Y, FLinearColor(0.02f, 0.02f, 0.03f, 0.94f));
+			const FSlateFontInfo StatsTitleFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(44.f * UIScale));
+			const FSlateFontInfo StatsRowFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(20.f * UIScale));
+			float StatsY = LocalSize.Y * 0.18f;
+			DrawMenuCentered(TEXT("STATS"), StatsY, StatsTitleFont, HUDColorWhite);
+			StatsY += 74.f * UIScale;
+			TArray<FString> StatsLines;
+			GameMode->GetStatsLines(StatsLines);
+			for (const FString& StatsLine : StatsLines)
+			{
+				DrawMenuCentered(StatsLine, StatsY, StatsRowFont, HUDColorWhite);
+				StatsY += 36.f * UIScale;
+			}
+			DrawMenuCentered(TEXT("Press any key to return"), LocalSize.Y - 64.f * UIScale, SmallFont, HUDColorReload);
 		}
+		else
+		{
+			DrawMenuCentered(TEXT("PAUSED"), MenuY, MenuTitleFont, HUDColorWhite);
 
-		DrawMenuCentered(TEXT("Up/Down select    Left/Right change    Enter confirm    Esc resume"), LocalSize.Y - 64.f * UIScale, SmallFont, HUDColorDim);
+			// Row positions come from the controller so mouse clicks hit the same rows that are drawn here.
+			const TArray<FString>& MenuLines = PDController->GetPauseMenuLines();
+			const int32 SelectedRow = PDController->GetPauseMenuItem();
+			for (int32 Row = 0; Row < MenuLines.Num(); ++Row)
+			{
+				FVector2D RowMin;
+				FVector2D RowMax;
+				PDController->GetPauseMenuRowRect(FVector2D(LocalSize), Row, RowMin, RowMax);
+				const bool bSelected = Row == SelectedRow;
+				const FString RowText = bSelected ? FString::Printf(TEXT(">  %s  <"), *MenuLines[Row]) : MenuLines[Row];
+				const FLinearColor RowColor = bSelected ? MenuSelected : HUDColorWhite;
+				if (bSelected)
+				{
+					DrawBox(static_cast<float>(RowMin.X), static_cast<float>(RowMin.Y), static_cast<float>(RowMax.X - RowMin.X), static_cast<float>(RowMax.Y - RowMin.Y), FLinearColor(1.f, 0.84f, 0.25f, 0.10f));
+				}
+				DrawMenuCentered(RowText, static_cast<float>(RowMin.Y), MenuRowFont, RowColor);
+			}
+
+			DrawMenuCentered(TEXT("Click a row (left/right half changes a value) or use Up/Down, Left/Right, Enter    Esc resume"), LocalSize.Y - 64.f * UIScale, SmallFont, HUDColorDim);
+		}
 	}
 
 	return ContentLayer + 9;
@@ -689,6 +766,18 @@ void UPDHUDWidget::HandleHitConfirmed(bool bHeadshot, bool bKilled, FVector /*Im
 	}
 
 	ShowHitMarker(bHeadshot, bKilled);
+}
+
+void UPDHUDWidget::ShowVehicleHitMarker(bool bKilled)
+{
+	bHUDHitMarker = true;
+	bHUDHitMarkerHeadshot = false;
+	bHUDHitMarkerKilled = bKilled;
+	InvalidateLayoutAndVolatility();
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().SetTimer(HitMarkerTimerHandle, this, &UPDHUDWidget::ClearHitMarker, HitMarkerDuration, false);
+	}
 }
 
 void UPDHUDWidget::ClearHitMarker()

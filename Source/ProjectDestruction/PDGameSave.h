@@ -29,4 +29,28 @@ public:
 	/** Number of finished matches. */
 	UPROPERTY()
 	int32 MatchesPlayed = 0;
+
+	/** Best kill-target match per difficulty (0 Easy, 1 Normal, 2 Hard). */
+	UPROPERTY()
+	int32 BestKillsByDifficulty[3] = { 0, 0, 0 };
+
+	/** Best time per difficulty for the best kill-target match. */
+	UPROPERTY()
+	float BestTimeByDifficulty[3] = { 0.f, 0.f, 0.f };
+
+	/** Best survival wave per difficulty. */
+	UPROPERTY()
+	int32 BestWaveByDifficulty[3] = { 0, 0, 0 };
+
+	/** Best score (kills, destroyed props and vehicles) per difficulty. */
+	UPROPERTY()
+	int32 BestScoreByDifficulty[3] = { 0, 0, 0 };
+
+	/** Props destroyed by the player in all matches. */
+	UPROPERTY()
+	int32 PropsDestroyed = 0;
+
+	/** Vehicles destroyed by the player in all matches. */
+	UPROPERTY()
+	int32 VehiclesDestroyed = 0;
 };

@@ -285,6 +285,11 @@ float UPDWeaponComponent::GetAdsAlpha() const
 
 // ------------------------------------------------------------------ Fire control
 
+void UPDWeaponComponent::SetHipFieldOfView(float NewHipFOV)
+{
+	HipFieldOfView = FMath::Clamp(NewHipFOV, 50.f, 130.f);
+}
+
 void UPDWeaponComponent::StartFire()
 {
 	if (bHolstered || IsOwnerDead() || bTriggerHeld)

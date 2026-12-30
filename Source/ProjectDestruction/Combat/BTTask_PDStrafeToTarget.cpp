@@ -39,9 +39,9 @@ EBTNodeResult::Type UBTTask_PDStrafeToTarget::ExecuteTask(UBehaviorTreeComponent
 		return EBTNodeResult::Failed;
 	}
 
-	if (PDController != nullptr && PDController->IsMatchEnded())
+	if (PDController != nullptr && (PDController->IsMatchEnded() || PDController->IsMelee()))
 	{
-		// Match is over: no more strafing. Stop steering and the nav path, then fail the task.
+		// Match over: no more strafing. Melee Rushers are steered by the controller. Stop and fail the task.
 		PDController->StopDirectMove();
 		PDController->StopMovement();
 		return EBTNodeResult::Failed;

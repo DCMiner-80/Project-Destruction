@@ -15,12 +15,16 @@
 #include "GameFramework/PlayerController.h"
 #include "InputAction.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Misc/Paths.h"
 #include "Movement/PDCharacter.h"
 #include "PDCoreTypes.h"
+#include "PDGameMode.h"
 #include "PDPlayerController.h"
 #include "ProjectDestruction.h"
 #include "Sound/SoundWave.h"
 #include "UObject/ConstructorHelpers.h"
+#include "UI/PDHUDWidget.h"
+#include "UnrealClient.h"
 
 namespace
 {
@@ -48,6 +52,9 @@ namespace
 	constexpr float PDVehicleRunOverDamage = 60.f;
 	constexpr float PDVehicleRunOverRadius = 180.f;
 	constexpr float PDVehicleBlastRadius = 500.f;
+	constexpr float PDVehicleTankBlastRadius = 260.f;
+	constexpr float PDVehicleTankBlastDamage = 35.f;
+	constexpr float PDVehicleWreckDriverDamage = 40.f;
 	constexpr float PDVehicleBlastDamage = 120.f;
 	constexpr float PDVehicleTankCannonDamage = 80.f;
 	constexpr float PDVehicleTankCannonCooldown = 0.9f;
@@ -626,20 +633,71 @@ void APDVehicle::FireTankCannon()
 	FPDFX::SpawnMuzzleFlash(World, Muzzle, AimDir, 3.f);
 	FPDFX::ShakeLocalPlayers(World, GetActorLocation(), 1500.f, 4.f);
 	FString HitName = TEXT("none");
+	AActor* const DirectHitActor = bHit ? Hit.GetActor() : nullptr;
+	bool bHitBot = false;
+	bool bKilledBot = false;
 	if (bHit)
 	{
-		FPDFX::SpawnExplosion(World, EndPoint, 140.f, FLinearColor(1.f, 0.6f, 0.2f, 1.f));
-		if (APDCharacter* Bot = Cast<APDCharacter>(Hit.GetActor()))
+		if (APDCharacter* Bot = Cast<APDCharacter>(DirectHitActor))
 		{
 			HitName = Bot->GetName();
 			DamageBot(Bot, PDVehicleTankCannonDamage, Hit.ImpactPoint);
+			bHitBot = true;
+			const UPDHealthComponent* Health = IsValid(Bot) ? Bot->FindComponentByClass<UPDHealthComponent>() : nullptr;
+			bKilledBot = Health != nullptr && Health->IsDead();
 		}
-		else if (Hit.GetActor() != nullptr)
+		else if (DirectHitActor != nullptr)
 		{
-			HitName = Hit.GetActor()->GetName();
+			HitName = DirectHitActor->GetName();
 		}
 	}
-	UE_LOG(LogPD, Log, TEXT("PDVehicle: tank fired hit=%s pitch=%.0f"), *HitName, CannonPitch);
+
+	// Blast feedback: fireball, camera shake, small splash on nearby bots, vehicles and props.
+	const FVector BlastCenter = EndPoint;
+	FPDFX::SpawnExplosion(World, BlastCenter, PDVehicleTankBlastRadius, FLinearColor(1.f, 0.58f, 0.18f, 1.f));
+	FPDFX::ShakeLocalPlayers(World, BlastCenter, 900.f, 3.f);
+	int32 BlastBots = 0;
+	for (TActorIterator<APDCharacter> It(World); It; ++It)
+	{
+		APDCharacter* Bot = *It;
+		if (!IsValid(Bot) || Bot == DirectHitActor || Bot->IsPlayerControlled() || Bot == DriverCharacter.Get())
+		{
+			continue;
+		}
+		const float Dist = FVector::Dist(Bot->GetActorLocation(), BlastCenter);
+		if (Dist > PDVehicleTankBlastRadius)
+		{
+			continue;
+		}
+		const float Falloff = FMath::Lerp(1.f, 0.25f, FMath::Clamp(Dist / PDVehicleTankBlastRadius, 0.f, 1.f));
+		DamageBot(Bot, PDVehicleTankBlastDamage * Falloff, BlastCenter);
+		++BlastBots;
+		bHitBot = true;
+		const UPDHealthComponent* PostHealth = IsValid(Bot) ? Bot->FindComponentByClass<UPDHealthComponent>() : nullptr;
+		if (PostHealth != nullptr && PostHealth->IsDead())
+		{
+			bKilledBot = true;
+		}
+	}
+	const int32 BlastProps = FPDFX::QueueDestructiblesInRadius(World, BlastCenter, PDVehicleTankBlastRadius, 120.f, this);
+	APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+	const int32 BlastVehicles = GameMode ? GameMode->DamageVehiclesInRadius(BlastCenter, PDVehicleTankBlastRadius, 60.f, this) : 0;
+	if (GameMode != nullptr)
+	{
+		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
+		GameMode->NotifyDestruction(BlastProps, 0);
+	}
+	if (bHitBot)
+	{
+		if (const APDPlayerController* PDController = Cast<APDPlayerController>(GetController()))
+		{
+			if (UPDHUDWidget* HUD = PDController->GetHUDWidget())
+			{
+				HUD->ShowVehicleHitMarker(bKilledBot);
+			}
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDVehicle: tank fired hit=%s pitch=%.0f blastBots=%d blastVehicles=%d blastProps=%d"), *HitName, CannonPitch, BlastBots, BlastVehicles, BlastProps);
 }
 
 void APDVehicle::UpdateCannonVisual()
@@ -666,7 +724,18 @@ void APDVehicle::DestroyVehicle()
 	CurrentSteer = 0.f;
 	UWorld* World = GetWorld();
 
-	// Put the driver on the ground before the vehicle turns into a wreck.
+	// The wreck blast hurts the driver before putting them on the ground.
+	if (APDCharacter* Driver = DriverCharacter.Get())
+	{
+		if (UPDHealthComponent* DriverHealth = Driver->GetHealthComponent())
+		{
+			if (!DriverHealth->IsDead())
+			{
+				DriverHealth->ApplyDirectDamage(PDVehicleWreckDriverDamage, GetActorLocation(), this);
+				UE_LOG(LogPD, Log, TEXT("PDVehicle: %s wreck blast hurt the driver for %.0f."), *GetName(), PDVehicleWreckDriverDamage);
+			}
+		}
+	}
 	if (APlayerController* PC = Cast<APlayerController>(GetController()))
 	{
 		if (IsValid(DriverCharacter.Get()))
@@ -677,6 +746,13 @@ void APDVehicle::DestroyVehicle()
 	}
 	DriverCharacter = nullptr;
 	StopEngineAudio();
+	if (World != nullptr)
+	{
+		if (APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
+		{
+			GameMode->NotifyDestruction(0, 1);
+		}
+	}
 
 	if (World != nullptr)
 	{
@@ -940,6 +1016,9 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 	static FVector StepStart = FVector::ZeroVector;
 	static TWeakObjectPtr<UWorld> TestWorld;
 	static FVector TestLandLoc = FVector::ZeroVector;
+	static TWeakObjectPtr<APDCharacter> BotTestMelee;
+	static TWeakObjectPtr<APDCharacter> BotTestShooter;
+	static float BotTestHealthBefore = -1.f;
 
 	auto Fail = [PC](const TCHAR* Reason) -> bool
 	{
@@ -1010,7 +1089,7 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 	}
 	TestWorld = World;
 	SelfTestTimer += DeltaSeconds;
-	if (SelfTestTimer > 30.f)
+	if (SelfTestTimer > 45.f)
 	{
 		return Fail(TEXT("timeout"));
 	}
@@ -1126,14 +1205,167 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 			return Fail(TEXT("car did not drive far enough"));
 		}
 		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test car drove %.0f cm."), Moved);
-		Car->ExitVehicle(PC);
+		// Normal drive mode from here: the test bots below damage the car through ApplyVehicleDamage.
+		Car->TestSteer = 0.f;
 		Car->bTestInput = false;
-		if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
-		{
-			return Fail(TEXT("car exit did not restore the character"));
-		}
-		Step = 2;
+		Step = 6;
 		StepTime = 0.f;
+		return true;
+	}
+
+	if (Step == 6)
+	{
+		// Rusher bot beside the driven car: it must run at the car and hurt it with melee hits (bot vs driven vehicle).
+		APDVehicle* Car = TestCar.Get();
+		APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+		if (!IsValid(Car) || GameMode == nullptr)
+		{
+			return Fail(TEXT("car lost during the bot test"));
+		}
+		StepTime += DeltaSeconds;
+		if (BotTestHealthBefore < 0.f)
+		{
+			float CarRadius = 0.f;
+			float CarHalfHeight = 0.f;
+			Car->GetSimpleCollisionCylinder(CarRadius, CarHalfHeight);
+			const float SpawnOffset = FMath::Clamp(CarRadius + 45.f, 110.f, 190.f);
+			const FVector CarLoc = Car->GetActorLocation();
+			const FVector Sides[4] = { Car->GetActorRightVector(), -Car->GetActorRightVector(), Car->GetActorForwardVector(), -Car->GetActorForwardVector() };
+			const FCollisionShape BotShape = FCollisionShape::MakeCapsule(30.f, 88.f);
+			FCollisionQueryParams BotSpawnParams(SCENE_QUERY_STAT(PDVehicleMeleeBot), false, Car);
+			BotSpawnParams.AddIgnoredActor(PlayerChar);
+			FVector SpawnLoc = FVector::ZeroVector;
+			bool bFreeSpot = false;
+			for (const FVector& Side : Sides)
+			{
+				const FVector TryLoc = CarLoc + Side * SpawnOffset + FVector(0.f, 0.f, 95.f);
+				if (!World->OverlapBlockingTestByChannel(TryLoc, FQuat::Identity, ECC_Pawn, BotShape, BotSpawnParams))
+				{
+					SpawnLoc = TryLoc;
+					bFreeSpot = true;
+					break;
+				}
+			}
+			if (!bFreeSpot)
+			{
+				return Fail(TEXT("no free spot for the melee test bot"));
+			}
+			BotTestMelee = GameMode->SpawnBotAtTransform(FTransform(FRotator::ZeroRotator, SpawnLoc), 4);
+			if (!BotTestMelee.IsValid())
+			{
+				return Fail(TEXT("could not spawn the melee test bot"));
+			}
+			BotTestHealthBefore = Car->VehicleHealth;
+			return true;
+		}
+		if (Car->VehicleHealth < BotTestHealthBefore - 0.01f)
+		{
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test melee bot hurt the driven car %.0f -> %.0f health."), BotTestHealthBefore, Car->VehicleHealth);
+			if (APDCharacter* MeleeBot = BotTestMelee.Get())
+			{
+				MeleeBot->Destroy();
+			}
+			BotTestMelee = nullptr;
+			BotTestHealthBefore = -1.f;
+			Step = 7;
+			StepTime = 0.f;
+			return true;
+		}
+		if (StepTime > 4.f)
+		{
+			if (APDCharacter* MeleeBot = BotTestMelee.Get())
+			{
+				MeleeBot->Destroy();
+			}
+			BotTestMelee = nullptr;
+			return Fail(TEXT("melee bot did not hurt the driven car"));
+		}
+		return true;
+	}
+
+	if (Step == 7)
+	{
+		// Rifle bot in front of the driven car: it must see the car and hurt it with bullets (bot vs driven vehicle).
+		APDVehicle* Car = TestCar.Get();
+		APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+		if (!IsValid(Car) || GameMode == nullptr)
+		{
+			return Fail(TEXT("car lost during the shooter test"));
+		}
+		StepTime += DeltaSeconds;
+		if (!BotTestShooter.IsValid() && BotTestHealthBefore <= -0.5f)
+		{
+			const FVector CarLoc = Car->GetActorLocation();
+			const float ShooterDistance = 480.f;
+			const FVector Dirs[4] = { Car->GetActorForwardVector(), -Car->GetActorForwardVector(), Car->GetActorRightVector(), -Car->GetActorRightVector() };
+			const FCollisionShape BotShape = FCollisionShape::MakeCapsule(30.f, 88.f);
+			FCollisionQueryParams BotSpawnParams(SCENE_QUERY_STAT(PDVehicleShooterBot), false, Car);
+			BotSpawnParams.AddIgnoredActor(PlayerChar);
+			FCollisionQueryParams SightParams(SCENE_QUERY_STAT(PDVehicleShooterSight), false, Car);
+			SightParams.AddIgnoredActor(PlayerChar);
+			FVector SpawnLoc = FVector::ZeroVector;
+			bool bClearSpot = false;
+			for (const FVector& Dir : Dirs)
+			{
+				const FVector TryLoc = CarLoc + Dir * ShooterDistance + FVector(0.f, 0.f, 95.f);
+				if (World->OverlapBlockingTestByChannel(TryLoc, FQuat::Identity, ECC_Pawn, BotShape, BotSpawnParams))
+				{
+					continue;
+				}
+				FHitResult SightHit;
+				if (World->LineTraceSingleByChannel(SightHit, TryLoc + FVector(0.f, 0.f, 60.f), CarLoc + FVector(0.f, 0.f, 60.f), PDChannels::WeaponTrace, SightParams))
+				{
+					continue;
+				}
+				SpawnLoc = TryLoc;
+				bClearSpot = true;
+				break;
+			}
+			if (!bClearSpot)
+			{
+				return Fail(TEXT("no clear spot for the shooter test bot"));
+			}
+			const FVector ToCar = (CarLoc - SpawnLoc).GetSafeNormal2D();
+			BotTestShooter = GameMode->SpawnBotAtTransform(FTransform(ToCar.Rotation(), SpawnLoc), 0);
+			if (!BotTestShooter.IsValid())
+			{
+				return Fail(TEXT("could not spawn the shooter test bot"));
+			}
+			BotTestHealthBefore = Car->VehicleHealth;
+			return true;
+		}
+		if (BotTestShooter.IsValid() && Car->VehicleHealth < BotTestHealthBefore - 0.01f)
+		{
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test shooter bot hurt the driven car %.0f -> %.0f health."), BotTestHealthBefore, Car->VehicleHealth);
+			if (APDCharacter* ShooterBot = BotTestShooter.Get())
+			{
+				ShooterBot->Destroy();
+			}
+			BotTestShooter = nullptr;
+			BotTestHealthBefore = -1.f;
+			Car->ExitVehicle(PC);
+			if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
+			{
+				return Fail(TEXT("car exit did not restore the character"));
+			}
+			if (PlayerChar->GetActorLocation().Z < 80.f)
+			{
+				return Fail(TEXT("car exit placed the character too low"));
+			}
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test car exit height ok (Z=%.0f)."), PlayerChar->GetActorLocation().Z);
+			Step = 2;
+			StepTime = 0.f;
+			return true;
+		}
+		if (StepTime > 8.f)
+		{
+			if (APDCharacter* ShooterBot = BotTestShooter.Get())
+			{
+				ShooterBot->Destroy();
+			}
+			BotTestShooter = nullptr;
+			return Fail(TEXT("shooter bot did not hurt the driven car"));
+		}
 		return true;
 	}
 
@@ -1249,6 +1481,9 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 		Tank->TestThrottle = 0.f;
 		Tank->TestSteer = 0.f;
 		TestTank = Tank;
+		// Screenshot with UI: shows the tank cannon reticle on the HUD while the player drives the tank.
+		FScreenshotRequest::RequestScreenshot(FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDVehicleTank.png")), true, false);
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test tank reticle screenshot requested."));
 		Step = 5;
 		StepTime = 0.f;
 		return true;
@@ -1325,6 +1560,17 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 			return true;
 		};
 
+		// Park the test car 1.9 m beside the flat dummy: shot 1's blast must hurt it (explosive splash on vehicles).
+		APDVehicle* SplashCar = TestCar.Get();
+		float CarHealthBefore = -1.f;
+		if (IsValid(SplashCar) && !SplashCar->bDestroyed)
+		{
+			const FVector ShotRight = FVector::CrossProduct(FVector::UpVector, ShotForward);
+			const FVector CarSpot = TankLoc + ShotForward * 330.f + ShotRight * 190.f;
+			SplashCar->SetActorLocationAndRotation(CarSpot, FRotator(0.f, ShotForward.Rotation().Yaw, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+			CarHealthBefore = SplashCar->VehicleHealth;
+		}
+
 		// Shot 1: the flat shot (0 degrees) must hit a standing bot dummy 3.3 m in front of the hull.
 		const FVector FlatTargetLoc = TankLoc + ShotForward * 330.f + FVector(0.f, 0.f, 90.f);
 		float FlatBefore = 0.f;
@@ -1338,6 +1584,18 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 			return Fail(TEXT("tank cannon did not hit the target"));
 		}
 		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test tank cannon hit %.0f -> %.0f health."), FlatBefore, FlatAfter);
+		if (CarHealthBefore >= 0.f)
+		{
+			const float CarHealthAfter = IsValid(SplashCar) ? SplashCar->VehicleHealth : 0.f;
+			if (CarHealthAfter >= CarHealthBefore - 0.01f)
+			{
+				return Fail(TEXT("tank cannon blast did not hurt the car"));
+			}
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test tank blast hurt the car %.0f -> %.0f health."), CarHealthBefore, CarHealthAfter);
+			// Screenshot with UI: the vehicle hit marker is visible for a short time after the blast.
+			FScreenshotRequest::RequestScreenshot(FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDVehicleBlast.png")), true, false);
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test blast hit marker screenshot requested."));
+		}
 
 		// Shot 2: up/down aim. Max pitch must hit a dummy on the raised aim line, above the flat shot line.
 		const FVector RaisedTargetLoc = ShotRayStart + ShotRaisedDir * RaisedRayDistance;

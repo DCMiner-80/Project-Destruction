@@ -81,6 +81,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Vehicle")
 	bool IsTank() const { return bTank; }
 
+	/** Current cannon pitch in degrees (positive = up, -12..+25). */
+	UFUNCTION(BlueprintPure, Category = "PD|Vehicle")
+	float GetCannonPitch() const { return CannonPitch; }
+
 	/** Character that currently drives or flies this vehicle, or null when it is empty. The driver is hidden while inside. */
 	APDCharacter* GetDriverCharacter() const { return DriverCharacter.Get(); }
 

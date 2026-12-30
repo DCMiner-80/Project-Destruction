@@ -17,7 +17,7 @@ class UPDHealthComponent;
  *   TargetActor (Object), StrafePoint (Vector), LastKnownLocation (Vector).
  * The names below must match the Blackboard asset created in the Editor.
  *
- * Combat profiles (ConfigureArchetype, index % 4): 0 Rifle, 1 SMG, 2 LMG, 3 Sniper.
+ * Combat profiles (ConfigureArchetype, index % 5): 0 Rifle, 1 SMG, 2 LMG, 3 Sniper, 4 Rusher (fast melee bot).
  * Threat reaction: flees short-fuse throwables and incoming MOAB bombers, dodges sideways after damage.
  */
 UCLASS()
@@ -66,6 +66,14 @@ public:
 
 	/** True when the GameMode reports the match has ended; bots must hold fire. */
 	bool IsMatchEnded() const;
+
+	/** True for the melee Rusher archetype (index 4): runs at the target and hits it at close range instead of firing. */
+	UFUNCTION(BlueprintPure, Category = "PD|AI")
+	bool IsMelee() const { return ArchetypeIndex == 4; }
+
+	/** Preferred flank side around the target (+1 or -1), fixed per bot so bots spread out on both sides. */
+	UFUNCTION(BlueprintPure, Category = "PD|AI")
+	float GetFlankSide() const { return FlankSide; }
 
 	/** Random cone half-angle in degrees added to every bot shot (Sniper 0.6, Rifle 2.8, SMG 3.6, LMG 3.2). */
 	UFUNCTION(BlueprintPure, Category = "PD|AI")
@@ -125,6 +133,19 @@ private:
 
 	/** Sideways dodge after damage (at most one per 0.6 s, not right after a flee order). */
 	void StartDodge();
+
+	/** Melee Rusher logic: steer at the target and hit it at close range every MeleeInterval seconds. */
+	void UpdateMelee(APawn* ControlledPawn, float DeltaSeconds);
+
+	/** Flank side (+1 or -1) from the bot's unique id. */
+	float FlankSide = 1.f;
+
+	/** Melee profile values (scaled by difficulty in RefreshDifficulty). */
+	float MeleeDamage = 12.f;
+	float MeleeRange = 200.f;
+	float MeleeInterval = 0.8f;
+	double LastMeleeTime = -1000.0;
+	float MeleePathRetry = 0.f;
 
 	/** Cooldown (seconds) between two seek move requests while the bot has no target. */
 	float SeekRetryTime = 0.f;

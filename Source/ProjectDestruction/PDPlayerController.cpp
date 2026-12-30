@@ -1,6 +1,9 @@
 #include "PDPlayerController.h"
 
+#include "AudioDevice.h"
 #include "Blueprint/UserWidget.h"
+#include "Camera/CameraComponent.h"
+#include "Engine/World.h"
 #include "GameFramework/PlayerInput.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
@@ -10,15 +13,25 @@
 #include "ProjectDestruction.h"
 #include "UObject/ConstructorHelpers.h"
 #include "UI/PDHUDWidget.h"
+#include "Weapons/PDWeaponComponent.h"
 
 namespace
 {
 	const TCHAR* PDInputSection = TEXT("PD.Input");
 	const TCHAR* PDSensitivityKey = TEXT("MouseSensitivity");
 	const TCHAR* PDInvertYKey = TEXT("InvertLookY");
+	const TCHAR* PDFieldOfViewKey = TEXT("FieldOfView");
+	const TCHAR* PDVolumeKey = TEXT("Volume");
 	constexpr float PDMinLookSensitivity = 0.1f;
 	constexpr float PDMaxLookSensitivity = 5.f;
 	constexpr float PDSensitivityStep = 0.1f;
+	constexpr float PDMinFieldOfView = 70.f;
+	constexpr float PDMaxFieldOfView = 120.f;
+	constexpr float PDFieldOfViewStep = 5.f;
+	constexpr float PDVolumeStep = 0.1f;
+	constexpr float PauseTitleOffset = 74.f;
+	constexpr float PauseRowHeight = 40.f;
+	constexpr float PauseRowWidth = 760.f;
 	constexpr int32 PDBotCountMin = 1;
 	constexpr int32 PDBotCountMax = 8;
 	constexpr int32 PDBotCountDefault = 4;
@@ -29,12 +42,16 @@ namespace
 		PDRowResume = 0,
 		PDRowSensitivity = 1,
 		PDRowInvertY = 2,
-		PDRowBots = 3,
-		PDRowDifficulty = 4,
-		PDRowDeveloperMode = 5,
-		PDRowRestart = 6,
-		PDRowQuit = 7,
-		PDRowCount = 8
+		PDRowFOV = 3,
+		PDRowVolume = 4,
+		PDRowGameMode = 5,
+		PDRowBots = 6,
+		PDRowDifficulty = 7,
+		PDRowDeveloperMode = 8,
+		PDRowStats = 9,
+		PDRowRestart = 10,
+		PDRowQuit = 11,
+		PDRowCount = 12
 	};
 
 	const TCHAR* PDGetDifficultyName(int32 Index)
@@ -80,6 +97,7 @@ void APDPlayerController::BeginPlay()
 {
 	Super::BeginPlay();
 	LoadInputOptions();
+	ApplyMasterVolume();
 
 	if (IsLocalController())
 	{
@@ -111,6 +129,16 @@ void APDPlayerController::LoadInputOptions()
 	if (GConfig && GConfig->GetBool(PDInputSection, PDInvertYKey, LoadedInvert, GGameUserSettingsIni))
 	{
 		bInvertLookY = LoadedInvert;
+	}
+	float LoadedFOV = FieldOfView;
+	if (GConfig && GConfig->GetFloat(PDInputSection, PDFieldOfViewKey, LoadedFOV, GGameUserSettingsIni))
+	{
+		FieldOfView = FMath::Clamp(LoadedFOV, PDMinFieldOfView, PDMaxFieldOfView);
+	}
+	float LoadedVolume = MasterVolume;
+	if (GConfig && GConfig->GetFloat(PDInputSection, PDVolumeKey, LoadedVolume, GGameUserSettingsIni))
+	{
+		MasterVolume = FMath::Clamp(LoadedVolume, 0.f, 1.f);
 	}
 }
 
@@ -150,6 +178,75 @@ void APDPlayerController::PDInvertY()
 	UE_LOG(LogPD, Log, TEXT("PDInput: InvertLookY=%d"), bInvertLookY ? 1 : 0);
 }
 
+float APDPlayerController::GetFieldOfView() const
+{
+	return FMath::Clamp(FieldOfView, PDMinFieldOfView, PDMaxFieldOfView);
+}
+
+float APDPlayerController::GetMasterVolume() const
+{
+	return FMath::Clamp(MasterVolume, 0.f, 1.f);
+}
+
+void APDPlayerController::PDFOV(float NewValue)
+{
+	if (!FMath::IsFinite(NewValue))
+	{
+		return;
+	}
+	FieldOfView = FMath::Clamp(NewValue, PDMinFieldOfView, PDMaxFieldOfView);
+	if (GConfig)
+	{
+		GConfig->SetFloat(PDInputSection, PDFieldOfViewKey, FieldOfView, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	ApplyFieldOfView();
+	UE_LOG(LogPD, Log, TEXT("PDInput: FieldOfView=%.0f"), FieldOfView);
+}
+
+void APDPlayerController::ApplyFieldOfView()
+{
+	APDCharacter* Char = Cast<APDCharacter>(GetPawn());
+	if (Char == nullptr)
+	{
+		return;
+	}
+	if (UCameraComponent* Camera = Char->GetFirstPersonCamera())
+	{
+		Camera->SetFieldOfView(GetFieldOfView());
+	}
+	if (UPDWeaponComponent* Weapon = Char->GetWeaponComponent())
+	{
+		Weapon->SetHipFieldOfView(GetFieldOfView());
+	}
+}
+
+void APDPlayerController::ApplyMasterVolume()
+{
+	UWorld* World = GetWorld();
+	FAudioDevice* AudioDevice = World ? World->GetAudioDeviceRaw() : nullptr;
+	if (AudioDevice != nullptr)
+	{
+		AudioDevice->SetTransientPrimaryVolume(GetMasterVolume());
+	}
+}
+
+void APDPlayerController::GetPauseMenuRowRect(const FVector2D& ViewportSize, int32 Row, FVector2D& OutMin, FVector2D& OutMax) const
+{
+	const float UIScale = FMath::Clamp(static_cast<float>(ViewportSize.Y) / 1080.f, 0.6f, 2.5f);
+	const float RowHeight = PauseRowHeight * UIScale;
+	const float RowWidth = PauseRowWidth * UIScale;
+	const float Top = static_cast<float>(ViewportSize.Y) * 0.17f + PauseTitleOffset * UIScale + Row * RowHeight;
+	const float Left = static_cast<float>(ViewportSize.X) * 0.5f - RowWidth * 0.5f;
+	OutMin = FVector2D(Left, Top);
+	OutMax = FVector2D(Left + RowWidth, Top + RowHeight);
+}
+
+bool APDPlayerController::IsPauseActionRow(int32 Row) const
+{
+	return Row == PDRowResume || Row == PDRowStats || Row == PDRowRestart || Row == PDRowQuit;
+}
+
 // ------------------------------------------------------------------ Pause / settings menu
 
 bool APDPlayerController::InputKey(const FInputKeyParams& Params)
@@ -160,11 +257,31 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 
 	if (bPauseMenuOpen)
 	{
+		// Stats page: any key or click closes it and returns to the menu. (Log lines below trace how the menu closes.)
+		if (bStatsPageOpen)
+		{
+			if (bPressed && Key != EKeys::MouseX && Key != EKeys::MouseY && Key != EKeys::Mouse2D)
+			{
+				bStatsPageOpen = false;
+				RebuildPauseMenuLines();
+				NotifyPauseMenuChanged();
+			}
+			return true;
+		}
 		if (Key == EKeys::Escape)
 		{
 			if (bPressed)
 			{
+				UE_LOG(LogPD, Log, TEXT("PDPause: Escape close."));
 				ClosePauseMenu();
+			}
+			return true;
+		}
+		if (Key == EKeys::LeftMouseButton)
+		{
+			if (bPressed)
+			{
+				HandlePauseMenuClick();
 			}
 			return true;
 		}
@@ -247,9 +364,16 @@ void APDPlayerController::OpenPauseMenu()
 		return;
 	}
 	bPauseMenuOpen = true;
+	bStatsPageOpen = false;
 	PauseMenuItem = PDRowResume;
 	FlushPressedKeys();
 	RebuildPauseMenuLines();
+	// Show the mouse so rows can be clicked (left half = value down, right half = value up).
+	bShowMouseCursor = true;
+	FInputModeGameAndUI InputMode;
+	InputMode.SetHideCursorDuringCapture(false);
+	InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+	SetInputMode(InputMode);
 	UGameplayStatics::SetGamePaused(this, true);
 	NotifyPauseMenuChanged();
 	UE_LOG(LogPD, Log, TEXT("PDPause: menu opened"));
@@ -262,9 +386,69 @@ void APDPlayerController::ClosePauseMenu()
 		return;
 	}
 	bPauseMenuOpen = false;
+	bStatsPageOpen = false;
+	bShowMouseCursor = false;
+	SetInputMode(FInputModeGameOnly());
 	UGameplayStatics::SetGamePaused(this, false);
 	NotifyPauseMenuChanged();
 	UE_LOG(LogPD, Log, TEXT("PDPause: menu closed"));
+}
+
+void APDPlayerController::OpenPauseMenuForTest()
+{
+	OpenPauseMenu();
+}
+
+void APDPlayerController::OpenStatsPageForTest()
+{
+	if (!bPauseMenuOpen)
+	{
+		return;
+	}
+	bStatsPageOpen = true;
+	RebuildPauseMenuLines();
+	NotifyPauseMenuChanged();
+	UE_LOG(LogPD, Log, TEXT("PDUITest: stats page open."));
+}
+
+void APDPlayerController::ClosePauseMenuForTest()
+{
+	bStatsPageOpen = false;
+	ClosePauseMenu();
+}
+
+void APDPlayerController::HandlePauseMenuClick()
+{
+	int32 ViewX = 0;
+	int32 ViewY = 0;
+	GetViewportSize(ViewX, ViewY);
+	float MouseX = 0.f;
+	float MouseY = 0.f;
+	if (!GetMousePosition(MouseX, MouseY))
+	{
+		return;
+	}
+	UE_LOG(LogPD, Log, TEXT("PDPause: click at (%.0f,%.0f) viewport %dx%d."), MouseX, MouseY, ViewX, ViewY);
+	const FVector2D ViewSize(static_cast<float>(ViewX), static_cast<float>(ViewY));
+	for (int32 Row = 0; Row < PDRowCount && Row < PauseMenuLines.Num(); ++Row)
+	{
+		FVector2D Min;
+		FVector2D Max;
+		GetPauseMenuRowRect(ViewSize, Row, Min, Max);
+		if (MouseX >= Min.X && MouseX <= Max.X && MouseY >= Min.Y && MouseY <= Max.Y)
+		{
+			PauseMenuItem = Row;
+			if (IsPauseActionRow(Row))
+			{
+				ActivatePauseItem();
+			}
+			else
+			{
+				ChangePauseValue(MouseX < static_cast<float>(ViewX) * 0.5f ? -1 : 1);
+			}
+			return;
+		}
+	}
 }
 
 void APDPlayerController::NotifyPauseMenuChanged()
@@ -298,9 +482,13 @@ void APDPlayerController::RebuildPauseMenuLines()
 	PauseMenuLines.Add(TEXT("Resume"));
 	PauseMenuLines.Add(FString::Printf(TEXT("Mouse Sensitivity: %.1f"), GetLookSensitivity()));
 	PauseMenuLines.Add(FString::Printf(TEXT("Invert Y: %s"), bInvertLookY ? TEXT("On") : TEXT("Off")));
+	PauseMenuLines.Add(FString::Printf(TEXT("Field of View: %.0f"), GetFieldOfView()));
+	PauseMenuLines.Add(FString::Printf(TEXT("Volume: %.0f%%"), GetMasterVolume() * 100.f));
+	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode (next match): %s"), (GameMode && GameMode->IsSurvival()) ? TEXT("Survival") : TEXT("Kill Target")));
 	PauseMenuLines.Add(FString::Printf(TEXT("Bots (next match): %d"), BotCount));
 	PauseMenuLines.Add(FString::Printf(TEXT("Difficulty: %s"), PDGetDifficultyName(DifficultyIndex)));
 	PauseMenuLines.Add(FString::Printf(TEXT("Developer Mode: %s"), (GameMode && GameMode->IsDeveloperMode()) ? TEXT("On") : TEXT("Off")));
+	PauseMenuLines.Add(TEXT("Show Stats"));
 	PauseMenuLines.Add(TEXT("Restart Match"));
 	PauseMenuLines.Add(TEXT("Quit Game"));
 }
@@ -331,6 +519,32 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 		if (Direction != 0)
 		{
 			PDInvertY();
+		}
+		break;
+	case PDRowFOV:
+		if (Direction != 0)
+		{
+			const float NewFOV = FMath::Clamp(FMath::RoundToFloat((GetFieldOfView() + PDFieldOfViewStep * Direction) / PDFieldOfViewStep) * PDFieldOfViewStep, PDMinFieldOfView, PDMaxFieldOfView);
+			PDFOV(NewFOV);
+		}
+		break;
+	case PDRowVolume:
+		if (Direction != 0)
+		{
+			MasterVolume = FMath::Clamp(FMath::RoundToFloat((GetMasterVolume() + PDVolumeStep * Direction) * 10.f) / 10.f, 0.f, 1.f);
+			if (GConfig)
+			{
+				GConfig->SetFloat(PDInputSection, PDVolumeKey, MasterVolume, GGameUserSettingsIni);
+				GConfig->Flush(false, *GGameUserSettingsIni);
+			}
+			ApplyMasterVolume();
+			UE_LOG(LogPD, Log, TEXT("PDInput: Volume=%.2f"), MasterVolume);
+		}
+		break;
+	case PDRowGameMode:
+		if (GameMode && Direction != 0)
+		{
+			GameMode->SetGameModeType(GameMode->IsSurvival() ? EPDGameModeType::KillTarget : EPDGameModeType::Survival);
 		}
 		break;
 	case PDRowBots:
@@ -365,10 +579,16 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 
 void APDPlayerController::ActivatePauseItem()
 {
+	UE_LOG(LogPD, Log, TEXT("PDPause: activate row %d (%s)."), PauseMenuItem, PauseMenuLines.IsValidIndex(PauseMenuItem) ? *PauseMenuLines[PauseMenuItem] : TEXT("?"));
 	switch (PauseMenuItem)
 	{
 	case PDRowResume:
 		ClosePauseMenu();
+		break;
+	case PDRowStats:
+		bStatsPageOpen = !bStatsPageOpen;
+		RebuildPauseMenuLines();
+		NotifyPauseMenuChanged();
 		break;
 	case PDRowRestart:
 		RestartMatch();
@@ -386,8 +606,8 @@ void APDPlayerController::RestartMatch()
 {
 	if (bPauseMenuOpen)
 	{
-		bPauseMenuOpen = false;
-		UGameplayStatics::SetGamePaused(this, false);
+		// Full close: also hides the cursor, drops the stats page and restores the game-only input mode.
+		ClosePauseMenu();
 	}
 	if (UWorld* World = GetWorld())
 	{
@@ -442,6 +662,7 @@ void APDPlayerController::CreateAndBindHUD()
 	{
 		HUDWidget->BindToCharacter(Char);
 	}
+	ApplyFieldOfView();
 
 	// Developer mode (unlimited ammo, no death) follows every new player pawn. Safe for vehicles / missing pawns.
 	if (const UWorld* World = GetWorld())

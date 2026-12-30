@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # PD smoke test: runs an automated game session on PD_BattleMap and checks the log for key events,
-# then a short match session (kill target 1, test kill at 2 s), a short vehicle self-test session
-# and a developer mode self-test session. 35 checks in total (22 main, 3 match, 5 vehicle, 5 dev).
+# then a short match session (kill target 1, test kill at 2 s), a vehicle self-test session, a developer
+# mode self-test session, a showcase bot session, a survival mode session, a RestartTest session, a
+# melee Rusher session and a UI test session (HUD, pause menu, stats page and end screen screenshots).
+# 58 checks in total (22 main, 3 match, 9 vehicle, 5 dev, 4 showcase, 4 survival, 3 restart, 3 melee, 5 ui).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
 # Dev run hooks: ?Bots=2 ?DevTest=1 ?AutoQuit=16 (enables developer mode, checks the M32 Grenade Launcher is equipped, tests damage immunity and infinite ammo, then disables it).
+# Showcase run hooks: ?Bots=0 ?BotShowcase=1 ?AutoQuit=12 (spawns 4 showcase bots, saves two screenshots, removes them).
+# Survival run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?AutoQuit=14 (kill 1 bot at 2 s, wave 1 clears, wave 2 starts after the 3 s break).
+# Restart run hooks: ?Bots=0 ?RestartTest=1 ?AutoQuit=8 (RestartMatch at 2 s must use the saved bot count, not ?Bots=0).
+# Melee run hooks: ?Bots=5 ?AutoQuit=18 (archetype 4 = Rusher: bot 4 reaches the idle player and lands a melee hit).
+# UI run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?UITest=1 ?AutoQuit=16 (saves Saved/Screenshots/PDUIHud.png, PDUIMenu.png, PDUIStats.png and PDUIEnd.png, then ends the survival match).
 # Usage: Tools/pd_smoke_test.sh [seconds]   (default 45)
 # Exit code 0 = all checks passed, 1 = at least one check failed.
 set -u
@@ -111,8 +118,12 @@ if grep -Eq "PDVehicle: SELFTEST PASS" "$VLOG" && ! grep -Eq "PDVehicle: SELFTES
 else
   echo "FAIL  vehicle self-test"; FAIL=1
 fi
+check     "melee bot hurts driven car"   "PDVehicle: self-test melee bot hurt the driven car" "$VLOG"
+check     "shooter bot hurts driven car" "PDVehicle: self-test shooter bot hurt the driven car" "$VLOG"
+check     "car exit height ok"      "PDVehicle: self-test car exit height ok" "$VLOG"
 check     "tank cannon flat hit"    "PDVehicle: self-test tank cannon hit " "$VLOG"
 check     "tank cannon aim hit"     "PDVehicle: self-test tank cannon aim hit " "$VLOG"
+check     "tank blast hurts car"    "PDVehicle: self-test tank blast hurt the car" "$VLOG"
 TOTAL=$((TOTAL + 1))
 if [ "$vkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$VLOG"; then
   echo "PASS  vehicle run exits by AutoQuit"; PASSED=$((PASSED + 1))
@@ -153,6 +164,130 @@ else
 fi
 check_not "dev run no errors"       "Error: " "$DLOG"
 
+# Fifth short run: showcase bots (spawn 4, two screenshots, remove them 0.6 s after the close-up).
+SHOW_DUR=12
+SLOG="$(cygpath -u "$TEMP")/pd_smoke_showcase.log"
+rm -f "$SLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=0?BotShowcase=1?AutoQuit=$SHOW_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$SLOG")" >/dev/null 2>&1 &
+SPID=$!
+swaited=0
+while kill -0 "$SPID" 2>/dev/null && [ "$swaited" -lt $((SHOW_DUR + 60)) ]; do sleep 1; swaited=$((swaited + 1)); done
+skilled=0
+if kill -0 "$SPID" 2>/dev/null; then kill -9 "$SPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; skilled=1; fi
+
+echo "Showcase log: $SLOG ($(wc -l < "$SLOG" 2>/dev/null || echo 0) lines, ran ${swaited}s)"
+check     "showcase bots spawned"  "PDBotShowcase: spawned [1-9]" "$SLOG"
+check     "showcase bots removed"  "PDBotShowcase: showcase bots removed" "$SLOG"
+TOTAL=$((TOTAL + 1))
+if [ "$skilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$SLOG"; then
+  echo "PASS  showcase run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  showcase run exits by AutoQuit"; FAIL=1
+fi
+check_not "showcase run no errors"  "Error: " "$SLOG"
+
+# Sixth short run: survival mode (1 bot, KillTest kills it at 2 s, wave 2 starts after the 3 s break).
+SURV_DUR=14
+SURLOG="$(cygpath -u "$TEMP")/pd_smoke_survival.log"
+rm -f "$SURLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=1?Mode=1?KillTest=1?AutoQuit=$SURV_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$SURLOG")" >/dev/null 2>&1 &
+SUPID=$!
+suwaited=0
+while kill -0 "$SUPID" 2>/dev/null && [ "$suwaited" -lt $((SURV_DUR + 60)) ]; do sleep 1; suwaited=$((suwaited + 1)); done
+sukilled=0
+if kill -0 "$SUPID" 2>/dev/null; then kill -9 "$SUPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; sukilled=1; fi
+
+echo "Survival log: $SURLOG ($(wc -l < "$SURLOG" 2>/dev/null || echo 0) lines, ran ${suwaited}s)"
+check     "survival wave cleared" "PDGameMode: survival wave 1 cleared" "$SURLOG"
+check     "survival wave 2 started" "PDGameMode: survival wave 2 started" "$SURLOG"
+TOTAL=$((TOTAL + 1))
+if [ "$sukilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$SURLOG"; then
+  echo "PASS  survival run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  survival run exits by AutoQuit"; FAIL=1
+fi
+check_not "survival run no errors"  "Error: " "$SURLOG"
+
+# Seventh short run: RestartTest checks that RestartMatch uses the saved bot count, not ?Bots=0.
+RESTART_DUR=8
+RLOG="$(cygpath -u "$TEMP")/pd_smoke_restart.log"
+rm -f "$RLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=0?RestartTest=1?AutoQuit=$RESTART_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$RLOG")" >/dev/null 2>&1 &
+RPID=$!
+rwaited=0
+while kill -0 "$RPID" 2>/dev/null && [ "$rwaited" -lt $((RESTART_DUR + 60)) ]; do sleep 1; rwaited=$((rwaited + 1)); done
+rkilled=0
+if kill -0 "$RPID" 2>/dev/null; then kill -9 "$RPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; rkilled=1; fi
+
+echo "Restart log: $RLOG ($(wc -l < "$RLOG" 2>/dev/null || echo 0) lines, ran ${rwaited}s)"
+check     "restart uses saved bot count" "PDGameMode: RestartTest ok" "$RLOG"
+TOTAL=$((TOTAL + 1))
+if [ "$rkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$RLOG"; then
+  echo "PASS  restart run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  restart run exits by AutoQuit"; FAIL=1
+fi
+check_not "restart run no errors"  "Error: " "$RLOG"
+
+# Eighth short run: melee Rusher (6 bots would include one, 5 bots: archetype 4 falls on bot 4).
+MELEE_DUR=18
+MELEELOG="$(cygpath -u "$TEMP")/pd_smoke_melee.log"
+rm -f "$MELEELOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=5?AutoQuit=$MELEE_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$MELEELOG")" >/dev/null 2>&1 &
+MPID=$!
+mwaited=0
+while kill -0 "$MPID" 2>/dev/null && [ "$mwaited" -lt $((MELEE_DUR + 60)) ]; do sleep 1; mwaited=$((mwaited + 1)); done
+mkilled=0
+if kill -0 "$MPID" 2>/dev/null; then kill -9 "$MPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; mkilled=1; fi
+
+echo "Melee log: $MELEELOG ($(wc -l < "$MELEELOG" 2>/dev/null || echo 0) lines, ran ${mwaited}s)"
+check     "rusher melee hit"      "PDBotAIController_4 melee hit on" "$MELEELOG"
+TOTAL=$((TOTAL + 1))
+if [ "$mkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$MELEELOG"; then
+  echo "PASS  melee run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  melee run exits by AutoQuit"; FAIL=1
+fi
+check_not "melee run no errors"    "Error: " "$MELEELOG"
+
+# Ninth short run: UI test (HUD, pause menu, stats page and survival end screen screenshots, then EndMatch).
+UI_DUR=16
+UILOG="$(cygpath -u "$TEMP")/pd_smoke_ui.log"
+rm -f "$UILOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=1?Mode=1?KillTest=1?UITest=1?AutoQuit=$UI_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$UILOG")" >/dev/null 2>&1 &
+UPID=$!
+uwaited=0
+while kill -0 "$UPID" 2>/dev/null && [ "$uwaited" -lt $((UI_DUR + 60)) ]; do sleep 1; uwaited=$((uwaited + 1)); done
+ukilled=0
+if kill -0 "$UPID" 2>/dev/null; then kill -9 "$UPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; ukilled=1; fi
+
+echo "UI log: $UILOG ($(wc -l < "$UILOG" 2>/dev/null || echo 0) lines, ran ${uwaited}s)"
+check     "ui stats page open"    "PDUITest: stats page open" "$UILOG"
+check     "ui test done"          "PDUITest: done" "$UILOG"
+check     "survival end screen"   "PDGameMode: match ended mode=survival" "$UILOG"
+TOTAL=$((TOTAL + 1))
+if [ "$ukilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$UILOG"; then
+  echo "PASS  ui run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  ui run exits by AutoQuit"; FAIL=1
+fi
+check_not "ui run no errors"       "Error: " "$UILOG"
+
 echo "Checks passed: $PASSED/$TOTAL"
 if [ "$FAIL" -eq 0 ]; then
   echo "RESULT: PASS"
@@ -162,5 +297,10 @@ else
   echo "Match log: $MLOG"
   echo "Vehicle log: $VLOG"
   echo "Dev log: $DLOG"
+  echo "Showcase log: $SLOG"
+  echo "Survival log: $SURLOG"
+  echo "Restart log: $RLOG"
+  echo "Melee log: $MELEELOG"
+  echo "UI log: $UILOG"
 fi
 exit "$FAIL"

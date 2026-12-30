@@ -7,6 +7,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "NavigationSystem.h"
+#include "PDCoreTypes.h"
 #include "ProjectDestruction.h"
 
 UBTTask_PDSelectStrafePoint::UBTTask_PDSelectStrafePoint()
@@ -35,10 +36,10 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 		}
 	}
 
-	// Match over: no more strafe point search or nav queries.
+	// Match over: no more strafe point search or nav queries. Melee Rushers are steered by the controller.
 	if (const APDBotAIController* PDController = Cast<APDBotAIController>(AIController))
 	{
-		if (PDController->IsMatchEnded())
+		if (PDController->IsMatchEnded() || PDController->IsMelee())
 		{
 			return EBTNodeResult::Failed;
 		}
@@ -61,13 +62,35 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 	const float MinDistanceSq = FMath::Square(FMath::Max(MinDistanceFromBot, 0.f));
 	const int32 Attempts = FMath::Max(MaxAttempts, 1);
 
+	// Cover and flank: prefer points that the target cannot see, on the bot's own side of the target.
+	const UWorld* CoverWorld = Pawn->GetWorld();
+	const APDBotAIController* PDController = Cast<APDBotAIController>(AIController);
+	const float FlankSide = PDController ? PDController->GetFlankSide() : 1.f;
+	const FVector ToBot = BotLocation - TargetLocation;
+	const float BotAngle = FMath::Atan2(ToBot.Y, ToBot.X);
+	const FVector TargetEye = TargetLocation + FVector(0.f, 0.f, 60.f);
+	auto IsHiddenFromTarget = [CoverWorld, &TargetEye, Pawn, Target](const FVector& Point)
+	{
+		if (CoverWorld == nullptr)
+		{
+			return false;
+		}
+		FCollisionQueryParams SightParams(SCENE_QUERY_STAT(PDStrafeCover), false, Pawn);
+		SightParams.AddIgnoredActor(Target);
+		FHitResult SightHit;
+		return CoverWorld->LineTraceSingleByChannel(SightHit, TargetEye, Point + FVector(0.f, 0.f, 100.f), PDChannels::WeaponTrace, SightParams);
+	};
+
 	bool bFound = false;
 	FVector ChosenPoint = BotLocation;
+	FVector FallbackPoint = FVector::ZeroVector;
+	bool bHasFallbackPoint = false;
+	const TCHAR* PointKind = TEXT("geometric");
 
 	for (int32 Attempt = 0; Attempt < Attempts; ++Attempt)
 	{
-		// Sample a random direction on the ring around the target.
-		const float Angle = FMath::FRandRange(0.f, 2.f * PI);
+		// Flank: sample the ring on the bot's side of the target instead of a random direction.
+		const float Angle = BotAngle + FlankSide * FMath::FRandRange(-0.35f, 0.95f);
 		const FVector RingDirection(FMath::Cos(Angle), FMath::Sin(Angle), 0.f);
 		const FVector DesiredPoint = TargetLocation + RingDirection * RingRadius;
 
@@ -90,9 +113,27 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 			continue;
 		}
 
-		ChosenPoint = Candidate;
+		if (!bHasFallbackPoint)
+		{
+			FallbackPoint = Candidate;
+			bHasFallbackPoint = true;
+		}
+		if (IsHiddenFromTarget(Candidate))
+		{
+			// Cover point: the target has no straight line of sight to it.
+			ChosenPoint = Candidate;
+			bFound = true;
+			PointKind = TEXT("cover");
+			break;
+		}
+	}
+
+	if (!bFound && bHasFallbackPoint)
+	{
+		// No cover point found: use the first valid flank point.
+		ChosenPoint = FallbackPoint;
 		bFound = true;
-		break;
+		PointKind = TEXT("flank");
 	}
 
 	if (!bFound)
@@ -147,7 +188,7 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 	}
 
 	Blackboard->SetValueAsVector(ResultKey, ChosenPoint);
-	UE_LOG(LogPD, Verbose, TEXT("BTTask_PDSelectStrafePoint: %s at %s -> %s"),
-		*Pawn->GetName(), *BotLocation.ToCompactString(), *ChosenPoint.ToCompactString());
+	UE_LOG(LogPD, Verbose, TEXT("BTTask_PDSelectStrafePoint: %s at %s -> %s kind=%s"),
+		*Pawn->GetName(), *BotLocation.ToCompactString(), *ChosenPoint.ToCompactString(), PointKind);
 	return EBTNodeResult::Succeeded;
 }

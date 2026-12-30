@@ -95,7 +95,7 @@ int32 PDBotAppearance::Attach(APDCharacter* Bot, int32 ArchetypeIndex)
 	VisualRoot->SetupAttachment(BotRoot);
 	VisualRoot->RegisterComponent();
 
-	const int32 ClampedArchetype = FMath::Clamp(ArchetypeIndex, 0, 3);
+	const int32 ClampedArchetype = FMath::Clamp(ArchetypeIndex, 0, 4);
 	PDBotBody::Build(Bot, VisualRoot, ClampedArchetype);
 	const FPDBotSkullParts Skull = PDBotSkull::Build(Bot, VisualRoot, ClampedArchetype);
 

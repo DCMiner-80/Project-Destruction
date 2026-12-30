@@ -11,6 +11,7 @@
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PDCoreTypes.h"
+#include "PDGameMode.h"
 #include "ProjectDestruction.h"
 
 namespace
@@ -272,10 +273,21 @@ void APDMOAB::Explode(const FVector& GroundPoint, const FVector& GroundNormal, c
 	// Budgeted: the queue collects the actors now and a pump destroys at most 16 per frame (no frame spike).
 	const int32 DestroyedActors = FPDFX::QueueDestructiblesInRadius(World, Center, Radius, 0.f, this);
 
-	// 2. Pawn damage with linear falloff 1.0 -> 0.25.
+	// 2. Pawn damage with linear falloff 1.0 -> 0.25, plus vehicles and the destruction score.
 	int32 DamagedPawns = 0;
 	int32 KilledPawns = 0;
 	DamagePawns(Center, DamagedPawns, KilledPawns);
+	APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+	const int32 DamagedVehicles = GameMode ? GameMode->DamageVehiclesInRadius(Center, Radius, MOABBlastDamage * 0.75f, this) : 0;
+	if (GameMode != nullptr)
+	{
+		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
+		GameMode->NotifyDestruction(DestroyedActors, 0);
+	}
+	if (DamagedVehicles > 0)
+	{
+		UE_LOG(LogPD, Log, TEXT("PDMOAB: %d vehicles damaged in blast."), DamagedVehicles);
+	}
 
 	// 3. Presentation: fireball, smoke, flash, debris, big scorch mark on the ground.
 	FPDFX::SpawnExplosion(World, Center + Normal * 60.f, Radius, FLinearColor(1.f, 0.52f, 0.16f, 1.f));
