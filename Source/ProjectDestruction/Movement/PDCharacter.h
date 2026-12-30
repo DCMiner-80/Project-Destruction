@@ -16,6 +16,7 @@ class UPDEquipmentComponent;
 class UPDHealthComponent;
 class UPDWeaponComponent;
 class UPDWeaponViewModel;
+struct FKey;
 
 /**
  * Player and bot pawn.
@@ -72,6 +73,9 @@ public:
 	/** Adds a short camera shake to the local player view (Strength in degrees, decays over Duration). */
 	UFUNCTION(BlueprintCallable, Category = "PD|Camera")
 	void AddCameraShake(float Strength, float Duration);
+
+	/** Rebinds one Enhanced Input action in the default mapping context (ActionName: Lethal, Tactical, Prone, Dive, Slide, Reload). Returns true when the action and mapping context exist. */
+	bool RebindInputKey(const FName& ActionName, const FKey& OldKey, const FKey& NewKey);
 
 	// ------------------------------------------------------------------ State getters (AnimBP reads these)
 

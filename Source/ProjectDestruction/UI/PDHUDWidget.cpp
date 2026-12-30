@@ -1,5 +1,6 @@
 #include "UI/PDHUDWidget.h"
 
+#include "Audio/PDAudioManagerComponent.h"
 #include "Brushes/SlateColorBrush.h"
 #include "Combat/PDEquipmentComponent.h"
 #include "Combat/PDHealthComponent.h"
@@ -33,6 +34,18 @@ namespace
 
 	/** Maximum number of damage arcs kept at once. */
 	constexpr int32 MaxDamageArcs = 4;
+
+	/** Seconds the control hint line is shown at the start of a match. */
+	constexpr float ControlHintSeconds = 12.f;
+
+	/** Lifetime of a floating score popup (shared with the game mode). */
+	constexpr float ScorePopupSeconds = static_cast<float>(APDGameMode::ScorePopupLifetime);
+
+	/** Health percent below which the low-health beep plays. */
+	constexpr float LowHealthBeepPercent = 0.35f;
+
+	const FLinearColor HUDColorCombo(1.f, 0.84f, 0.25f, 0.98f);
+	const FLinearColor HUDColorPopupProp(0.92f, 0.94f, 0.98f, 0.98f);
 
 	const FLinearColor HUDColorWhite(1.f, 1.f, 1.f, 0.95f);
 	const FLinearColor HUDColorDim(0.82f, 0.82f, 0.82f, 0.95f);
@@ -149,14 +162,39 @@ void UPDHUDWidget::RefreshTimedHUD()
 	const int32 Kills = GameMode ? GameMode->GetPlayerKills() : 0;
 	const int32 Target = GameMode ? GameMode->GetMatchKillTarget() : 0;
 	const bool bFlashActive = World != nullptr && !HUDWeaponFlashText.IsEmpty() && Now < HUDWeaponFlashUntil;
-	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
+	const int32 Score = GameMode ? GameMode->GetPlayerScore() : 0;
+	const int32 ComboCount = GameMode ? GameMode->GetComboCount() : 0;
+	const int32 PopupCount = GameMode ? GameMode->GetScorePopups().Num() : 0;
+	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
 		Kills, ElapsedSeconds, MOABSeconds, PhaseIndex, Target,
 		PDController && PDController->IsPauseMenuOpen() ? 1 : 0,
 		PDController ? PDController->GetPauseMenuItem() : 0,
 		bFlashActive ? 1 : 0,
 		bHUDDead ? 1 : 0,
 		DamageArcs.Num(),
-		GameMode && GameMode->IsDeveloperMode() ? 1 : 0);
+		GameMode && GameMode->IsDeveloperMode() ? 1 : 0,
+		Score, ComboCount, PopupCount,
+		PDController && PDController->IsStatsPageOpen() ? 1 : 0,
+		PDController && PDController->IsControlsPageOpen() ? 1 : 0,
+		PDController ? PDController->GetControlsPageIndex() : 0,
+		PDController && PDController->IsWaitingForKey() ? 1 : 0);
+
+	// Low-health warning: a short 2D beep from the bound character's audio manager (retrigger guard keeps it to once a second).
+	if (World != nullptr && BoundCharacter.IsValid() && !bHUDDead && HUDMaxHealth > 0.f && HUDHealth > 0.f
+		&& HUDHealth / HUDMaxHealth < LowHealthBeepPercent
+		&& (GameMode == nullptr || GameMode->GetMatchPhase() != EPDMatchPhase::Ended))
+	{
+		if (UPDAudioManagerComponent* Audio = BoundCharacter->GetAudioManager())
+		{
+			Audio->PlayCue2D(EPDAudioCue::LowHealth, 0.8f);
+		}
+	}
+
+	// Score popups and the combo bar move every frame while they are visible: keep the fast repaint timer running.
+	if (World != nullptr && (PopupCount > 0 || ComboCount >= 2) && !World->GetTimerManager().IsTimerActive(DamageArcTimerHandle))
+	{
+		World->GetTimerManager().SetTimer(DamageArcTimerHandle, FTimerDelegate::CreateUObject(this, &UPDHUDWidget::UpdateDamageArcs), DamageArcFastInterval, true);
+	}
 
 	if (!bHasRefreshSignature || Signature != LastRefreshSignature)
 	{
@@ -175,7 +213,9 @@ void UPDHUDWidget::UpdateDamageArcs()
 	}
 	const double Now = World->GetTimeSeconds();
 	DamageArcs.RemoveAll([Now](const FPDDamageArc& Arc) { return Now - Arc.TriggerTime > DamageArcDuration; });
-	if (DamageArcs.Num() == 0)
+	const APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode());
+	const bool bPopupOrComboVisible = GameMode != nullptr && (GameMode->GetScorePopups().Num() > 0 || GameMode->GetComboCount() >= 2);
+	if (DamageArcs.Num() == 0 && !bPopupOrComboVisible)
 	{
 		World->GetTimerManager().ClearTimer(DamageArcTimerHandle);
 	}
@@ -436,6 +476,26 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		const FVector2f KillsSize = MeasureText(KillsText, SmallFont);
 		DrawTextShadowed(KillsText, RightX - KillsSize.X, LocalSize.Y - 132.f * UIScale, SmallFont, PlayerKills > 0 ? HUDColorWhite : HUDColorDim);
 
+		// Destruction combo: "COMBO x4" with a bar that shows the rest of the 3 s window.
+		const int32 ComboCount = GameMode ? GameMode->GetComboCount() : 0;
+		if (ComboCount >= 2 && MatchPhase == EPDMatchPhase::Playing)
+		{
+			const FString ComboText = FString::Printf(TEXT("COMBO x%d"), ComboCount);
+			const FVector2f ComboSize = MeasureText(ComboText, SmallFont);
+			const float ComboY = LocalSize.Y - 160.f * UIScale;
+			DrawTextShadowed(ComboText, RightX - ComboSize.X, ComboY, SmallFont, HUDColorCombo);
+			const float ComboBarW = 120.f * UIScale;
+			const float ComboBarH = 5.f * UIScale;
+			const float ComboBarX = RightX - ComboBarW;
+			const float ComboBarY = ComboY + ComboSize.Y + 3.f * UIScale;
+			const float ComboRemaining = FMath::Clamp(GameMode->GetComboTimeRemaining() / 3.f, 0.f, 1.f);
+			DrawBox(ComboBarX, ComboBarY, ComboBarW, ComboBarH, HUDColorBarBack);
+			if (ComboRemaining > 0.f)
+			{
+				DrawBox(ComboBarX, ComboBarY, ComboBarW * ComboRemaining, ComboBarH, HUDColorCombo);
+			}
+		}
+
 		// Short bright flash bottom-centre after a weapon switch.
 		const UWorld* FlashWorld = GetWorld();
 		if (FlashWorld != nullptr && !HUDWeaponFlashText.IsEmpty() && FlashWorld->GetTimeSeconds() < HUDWeaponFlashUntil)
@@ -459,6 +519,59 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			: FString::Printf(TEXT("G FRAG x%d   Q STICKY x%d"), HUDLethalCharges, HUDTacticalCharges);
 		const FString EquipText = FString::Printf(TEXT("%s   %s   WHEEL / 1-0: SWITCH GUN"), *ChargesText, *MOABText);
 		DrawTextShadowed(EquipText, BarX, BarY - 52.f * UIScale, SmallFont, MOABColor);
+	}
+
+	// ---- Control hints for the first seconds of a match (keys follow the Controls page) ----
+	if (PDController != nullptr && MatchPhase == EPDMatchPhase::Playing && !bHUDDead
+		&& MatchElapsed < ControlHintSeconds && !PDController->IsPauseMenuOpen())
+	{
+		const FString HintText = PDController->GetControlHintLine();
+		const FVector2f HintSize = MeasureText(HintText, SmallFont);
+		const float FadeAlpha = FMath::Clamp((ControlHintSeconds - MatchElapsed) / 2.f, 0.35f, 1.f);
+		const float HintY = LocalSize.Y - 208.f * UIScale;
+		DrawBox(Center.X - HintSize.X * 0.5f - 10.f * UIScale, HintY - 4.f * UIScale, HintSize.X + 20.f * UIScale, HintSize.Y + 8.f * UIScale, FLinearColor(0.f, 0.f, 0.f, 0.42f * FadeAlpha));
+		DrawTextShadowed(HintText, Center.X - HintSize.X * 0.5f, HintY, SmallFont, FLinearColor(0.95f, 0.95f, 0.95f, FadeAlpha));
+	}
+
+	// ---- Floating score popups at their world position (+100 kill, +10 prop, +250 vehicle, with combo) ----
+	if (GameMode != nullptr && PDController != nullptr && MatchPhase == EPDMatchPhase::Playing)
+	{
+		int32 ViewportX = 0;
+		int32 ViewportY = 0;
+		PDController->GetViewportSize(ViewportX, ViewportY);
+		const float ProjectScaleX = ViewportX > 0 ? LocalSize.X / static_cast<float>(ViewportX) : 1.f;
+		const float ProjectScaleY = ViewportY > 0 ? LocalSize.Y / static_cast<float>(ViewportY) : 1.f;
+		const FSlateFontInfo PopupFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(20.f * UIScale));
+		for (const FPDScorePopup& Popup : GameMode->GetScorePopups())
+		{
+			const float Age = static_cast<float>(NowSeconds - Popup.WorldTime);
+			if (Age < 0.f || Age > ScorePopupSeconds)
+			{
+				continue;
+			}
+			FVector2D ScreenPos;
+			const FVector WorldPos = Popup.Location + FVector(0.f, 0.f, 90.f + Age * 70.f);
+			if (!PDController->ProjectWorldLocationToScreen(WorldPos, ScreenPos, false))
+			{
+				continue;
+			}
+			const float PopupAlpha = FMath::Clamp(1.f - Age / ScorePopupSeconds, 0.f, 1.f);
+			FLinearColor PopupColor = HUDColorPopupProp;
+			if (Popup.Points >= 250)
+			{
+				PopupColor = HUDColorCombo;
+			}
+			else if (Popup.Points >= 100)
+			{
+				PopupColor = HUDColorHeadshot;
+			}
+			PopupColor.A *= PopupAlpha;
+			const FString PopupText = FString::Printf(TEXT("+%d"), Popup.Points);
+			const FVector2f PopupSize = MeasureText(PopupText, PopupFont);
+			const float PopupX = static_cast<float>(ScreenPos.X) * ProjectScaleX - PopupSize.X * 0.5f;
+			const float PopupY = static_cast<float>(ScreenPos.Y) * ProjectScaleY - PopupSize.Y;
+			DrawTextShadowed(PopupText, PopupX, PopupY, PopupFont, PopupColor);
+		}
 	}
 
 	// ---- Death message (stays until the player pawn respawns and rebinds) ----
@@ -533,7 +646,14 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			}
 		}
 		DrawEndCentered(FString::Printf(TEXT("Best score  %d    Total kills  %d"), GameMode->GetBestScore(), GameMode->GetTotalKills()), EndY, EndRowFont, HUDColorDim);
-		EndY += 54.f * UIScale;
+		EndY += 38.f * UIScale;
+		// Match stats: accuracy, damage dealt and taken, props and vehicles destroyed.
+		DrawEndCentered(FString::Printf(TEXT("Accuracy  %d%%    Damage dealt  %d    Damage taken  %d"),
+			GameMode->GetAccuracyPercent(), FMath::RoundToInt(GameMode->GetMatchDamageDealt()), FMath::RoundToInt(GameMode->GetMatchDamageTaken())), EndY, EndRowFont, HUDColorWhite);
+		EndY += 38.f * UIScale;
+		DrawEndCentered(FString::Printf(TEXT("Props destroyed  %d    Vehicles destroyed  %d"),
+			GameMode->GetMatchPropsDestroyed(), GameMode->GetMatchVehiclesDestroyed()), EndY, EndRowFont, HUDColorDim);
+		EndY += 48.f * UIScale;
 		DrawEndCentered(TEXT("Press R to restart"), EndY, SmallFont, HUDColorReload);
 	}
 
@@ -554,7 +674,37 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		};
 
 		const float MenuY = LocalSize.Y * 0.17f;
-		if (PDController->IsStatsPageOpen() && GameMode != nullptr)
+		if (PDController->IsControlsPageOpen())
+		{
+			// Controls page (key bindings): Up/Down select a row, Enter captures the next key, Esc goes back to the menu.
+			PaintLayerOffset = 8;
+			DrawBox(0.f, 0.f, LocalSize.X, LocalSize.Y, FLinearColor(0.02f, 0.02f, 0.03f, 0.94f));
+			const FSlateFontInfo PageTitleFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(44.f * UIScale));
+			const FSlateFontInfo PageRowFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(22.f * UIScale));
+			float PageY = LocalSize.Y * 0.18f;
+			DrawMenuCentered(TEXT("CONTROLS"), PageY, PageTitleFont, HUDColorWhite);
+			PageY += 74.f * UIScale;
+			const TArray<FString>& ControlsLines = PDController->GetControlsPageLines();
+			const int32 ControlsSelected = PDController->GetControlsPageIndex();
+			const bool bWaiting = PDController->IsWaitingForKey();
+			for (int32 Row = 0; Row < ControlsLines.Num(); ++Row)
+			{
+				const bool bSelected = Row == ControlsSelected;
+				FString RowText = ControlsLines[Row];
+				if (bSelected && bWaiting)
+				{
+					RowText = FString::Printf(TEXT("%s  < press a key... (Esc cancel) >"), *ControlsLines[Row]);
+				}
+				else if (bSelected)
+				{
+					RowText = FString::Printf(TEXT(">  %s  <"), *RowText);
+				}
+				DrawMenuCentered(RowText, PageY, PageRowFont, bSelected ? MenuSelected : HUDColorWhite);
+				PageY += 40.f * UIScale;
+			}
+			DrawMenuCentered(TEXT("Up/Down select    Enter rebind    Esc back    (another action with the same key gets your old key)"), LocalSize.Y - 64.f * UIScale, SmallFont, HUDColorReload);
+		}
+		else if (PDController->IsStatsPageOpen() && GameMode != nullptr)
 		{
 			// Stats page (opened with the Show Stats row; any key returns to the menu): drawn instead of the menu rows.
 			PaintLayerOffset = 8;

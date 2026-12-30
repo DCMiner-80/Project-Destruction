@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
+#include "InputCoreTypes.h"
 #include "PDPlayerController.generated.h"
 
 class UPDHUDWidget;
@@ -13,13 +14,14 @@ struct FInputKeyParams;
  * Tick stays enabled for Enhanced Input processing only; game logic is event driven.
  *
  * Pause menu: Escape opens a menu (game paused, world frozen, mouse cursor visible) with Resume,
- * mouse sensitivity, invert-Y, field of view, master volume, game mode (Kill Target / Survival),
- * bot count, bot difficulty, developer mode (unlimited ammo and equipment, no death, starts with
- * the grenade launcher), stats page, restart match and quit game. Keyboard: Up/Down select,
- * Left/Right change, Enter confirm, Esc resume. Mouse: click a value row's left or right half to
- * change it, click an action row to run it. While the menu is open every key is consumed by
- * InputKey, so Escape never reaches the engine quit path.
- * When a match has ended, R restarts the match.
+ * mouse sensitivity, invert-Y, field of view, master volume, render scale, FPS limit, game mode
+ * (Kill Target / Survival), bot count, bot difficulty, developer mode (unlimited ammo and
+ * equipment, no death, starts with the grenade launcher), controls (key bindings page), stats
+ * page, restart match and quit game. Keyboard: Up/Down select, Left/Right change, Enter confirm,
+ * Esc resume. Mouse: click a value row's left or right half to change it, click an action row to
+ * run it. On the controls page Up/Down select a binding, Enter starts key capture and Esc goes
+ * back. While the menu is open every key is consumed by InputKey, so Escape never reaches the
+ * engine quit path. When a match has ended, R restarts the match.
  */
 UCLASS()
 class PROJECTDESTRUCTION_API APDPlayerController : public APlayerController
@@ -77,7 +79,38 @@ public:
 	bool IsStatsPageOpen() const { return bStatsPageOpen; }
 
 	/** Number of pause menu rows. */
-	static constexpr int32 PauseMenuRowCount = 12;
+	static constexpr int32 PauseMenuRowCount = 15;
+
+	/** Number of rebindable actions (Vehicle, MOAB, Frag, Sticky, Prone, Dive, Slide, Reload). */
+	static constexpr int32 KeyBindingCount = 8;
+
+	/** True while the controls (key bindings) page is open on the pause menu. */
+	UFUNCTION(BlueprintPure, Category = "PD|UI")
+	bool IsControlsPageOpen() const { return bControlsPageOpen; }
+
+	/** Highlighted row on the controls page. */
+	UFUNCTION(BlueprintPure, Category = "PD|UI")
+	int32 GetControlsPageIndex() const { return ControlsPageIndex; }
+
+	/** True while the controls page waits for a key press to bind the selected row. */
+	UFUNCTION(BlueprintPure, Category = "PD|UI")
+	bool IsWaitingForKey() const { return bWaitingForKey; }
+
+	/** Labels of the controls page rows (for example "Reload: R"). */
+	const TArray<FString>& GetControlsPageLines() const { return ControlsPageLines; }
+
+	/** Current key of a rebindable action. */
+	UFUNCTION(BlueprintPure, Category = "PD|Input")
+	FKey GetBoundKey(int32 Index) const;
+
+	/** Key that enters and exits a vehicle (default F). */
+	FKey GetVehicleKey() const;
+
+	/** Key that calls MOAB air support (default B). */
+	FKey GetMOABKey() const;
+
+	/** One-line control hint text for the HUD, built from the current key bindings. */
+	FString GetControlHintLine() const;
 
 	/** Screen-space rectangle of one pause menu row (shared by the HUD drawing and the mouse click test). */
 	void GetPauseMenuRowRect(const FVector2D& ViewportSize, int32 Row, FVector2D& OutMin, FVector2D& OutMax) const;
@@ -96,10 +129,13 @@ public:
 	/** Repaints the HUD after pause menu state changed (world timers do not run while paused). */
 	void NotifyPauseMenuChanged();
 
-	/** Test hooks for ?UITest=1: open the pause menu, open the stats page on it, close the menu. */
+	/** Test hooks for ?UITest=1 and ?ReviewTest=1: open the pause menu, stats page or controls page, close the menu, restart from the menu, rebind a key. */
 	void OpenPauseMenuForTest();
 	void OpenStatsPageForTest();
+	void OpenControlsPageForTest();
 	void ClosePauseMenuForTest();
+	void RestartFromMenuForTest();
+	bool RebindKeyForTest(int32 Index, const FKey& NewKey);
 
 	/** Keys: Escape opens the menu (or closes it), arrows/WASD move, Enter activates, R restarts an ended match. */
 	virtual bool InputKey(const FInputKeyParams& Params) override;
@@ -142,6 +178,46 @@ private:
 	/** Applies MasterVolume to the audio device (safe with no world). */
 	void ApplyMasterVolume();
 
+	/** One rebindable action: current key, default key, ini key name, menu label and Enhanced Input action name ("" for directly polled keys). */
+	struct FPDKeyBinding
+	{
+		FKey Key;
+		FKey DefaultKey;
+		const TCHAR* ConfigKey = TEXT("");
+		const TCHAR* Label = TEXT("");
+		const TCHAR* ActionName = TEXT("");
+	};
+
+	/** Fills the 8 default key bindings (called from the constructor). */
+	void InitKeyBindings();
+
+	/** Loads saved keys from GameUserSettings.ini [PD.Input] Key_*. */
+	void LoadKeyBindings();
+
+	/** Saves one binding to GameUserSettings.ini [PD.Input]. */
+	void SaveKeyBinding(int32 Index) const;
+
+	/** Applies one binding to the character mapping context (or stores it for a directly polled key). */
+	bool ApplyKeyBinding(int32 Index, const FKey& NewKey);
+
+	/** Applies saved non-default Enhanced Input keys when a player pawn binds (safe with no character). */
+	void ApplyKeyBindingsToPawn();
+
+	/** Rebinds an action from the controls page: swaps keys when another action already uses NewKey, then saves. */
+	void RebindKey(int32 Index, const FKey& NewKey);
+
+	/** Rebuilds the controls page label lines from the current keys. */
+	void RebuildControlsPageLines();
+
+	/** Loads and applies the saved video settings (render scale, FPS limit). */
+	void LoadVideoOptions();
+
+	/** Applies RenderScalePercent and FpsCapIndex (r.ScreenPercentage, t.MaxFPS). */
+	void ApplyVideoOptions() const;
+
+	/** Saves the video settings to GameUserSettings.ini [PD.Video]. */
+	void SaveVideoOptions() const;
+
 	/** True for rows that act on Enter / click instead of changing a value. */
 	bool IsPauseActionRow(int32 Row) const;
 
@@ -152,10 +228,19 @@ private:
 	bool bInvertLookY = false;
 	float FieldOfView = 90.f;
 	float MasterVolume = 1.f;
+	int32 RenderScalePercent = 100;
+	int32 FpsCapIndex = 0;
+
+	/** Rebindable keys (8 entries, see KeyBindingCount). */
+	TArray<FPDKeyBinding> KeyBindings;
 
 	/** Pause menu state. */
 	bool bPauseMenuOpen = false;
 	bool bStatsPageOpen = false;
+	bool bControlsPageOpen = false;
+	bool bWaitingForKey = false;
+	int32 ControlsPageIndex = 0;
 	int32 PauseMenuItem = 0;
 	TArray<FString> PauseMenuLines;
+	TArray<FString> ControlsPageLines;
 };

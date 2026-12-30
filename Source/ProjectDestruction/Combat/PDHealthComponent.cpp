@@ -2,7 +2,45 @@
 #include "ProjectDestruction.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
+#include "Movement/PDCharacter.h"
+#include "PDGameMode.h"
 #include "TimerManager.h"
+#include "Vehicles/PDVehicle.h"
+
+namespace
+{
+	/** True for the player character, on foot or hidden inside a driven vehicle. */
+	bool IsPlayerCharacter(const APDCharacter* Character)
+	{
+		if (Character == nullptr)
+		{
+			return false;
+		}
+		if (Character->IsPlayerControlled())
+		{
+			return true;
+		}
+		const UWorld* World = Character->GetWorld();
+		const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		const APDVehicle* Vehicle = PC ? Cast<APDVehicle>(PC->GetPawn()) : nullptr;
+		return Vehicle != nullptr && Vehicle->GetDriverCharacter() == Character;
+	}
+
+	/** True when the damage causer is the player pawn or a vehicle the player drives. */
+	bool IsPlayerCausedDamage(const AActor* Causer)
+	{
+		if (const APDCharacter* CauserChar = Cast<APDCharacter>(Causer))
+		{
+			return IsPlayerCharacter(CauserChar);
+		}
+		if (const APDVehicle* Vehicle = Cast<APDVehicle>(Causer))
+		{
+			return IsPlayerCharacter(Vehicle->GetDriverCharacter());
+		}
+		return false;
+	}
+}
 
 UPDHealthComponent::UPDHealthComponent()
 {
@@ -157,6 +195,26 @@ void UPDHealthComponent::ApplyDamageInternal(float FinalDamage, const FVector& S
 		// damage again from OnHealthChanged / OnDamaged is ignored.
 		bDead = true;
 		StopRegen();
+	}
+
+	// Match stats: damage the player took, and damage the player dealt to bots.
+	if (UWorld* World = GetWorld())
+	{
+		if (APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
+		{
+			const APDCharacter* OwnerChar = Cast<APDCharacter>(GetOwner());
+			if (OwnerChar != nullptr)
+			{
+				if (IsPlayerCharacter(OwnerChar))
+				{
+					GameMode->NotifyPlayerDamageTaken(AppliedDamage);
+				}
+				else if (IsPlayerCausedDamage(Causer))
+				{
+					GameMode->NotifyPlayerDamageDealt(AppliedDamage);
+				}
+			}
+		}
 	}
 
 	OnHealthChanged.Broadcast(Health, MaxHealth);

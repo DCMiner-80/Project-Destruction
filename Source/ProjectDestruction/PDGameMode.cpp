@@ -1,11 +1,14 @@
 #include "PDGameMode.h"
 
 #include "Air/PDAirSupport.h"
+#include "Audio/PDAudioManagerComponent.h"
 #include "Combat/PDBotAppearance.h"
 #include "Combat/PDBotAIController.h"
 #include "Combat/PDEquipmentComponent.h"
 #include "Combat/PDHealthComponent.h"
+#include "Combat/PDHealthPickup.h"
 #include "Combat/PDThrowable.h"
+#include "PDCoreTypes.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/DamageType.h"
@@ -46,6 +49,13 @@ namespace
 	const TCHAR* const PDDifficultyKey = TEXT("Difficulty");
 	const TCHAR* const PDDeveloperModeKey = TEXT("DeveloperMode");
 	const TCHAR* const PDGameModeKey = TEXT("GameMode");
+
+	// Spawn safety, pickups, score popups and survival scaling.
+	constexpr float PDSpawnProtectionSeconds = 0.5f;
+	constexpr int32 PDMaxScorePopups = 10;
+	constexpr int32 PDMaxHealthPickups = 6;
+	constexpr int32 PDMaxSurvivalBots = 8;
+	constexpr float PDMinHiddenSpawnDistance = 700.f;
 
 	// Weapon id of the six-shot grenade launcher (catalog slot 16). Developer Mode starts the player with it.
 	const TCHAR* const PDDevGrenadeLauncherId = TEXT("GL_PD_M32");
@@ -92,6 +102,15 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	ComboLastTime = -1000.0;
 	SurvivalWave = 1;
 	bSurvivalWavePending = false;
+	ScorePopups.Reset();
+	ActivePickups.Reset();
+	BotSpawnPool.Reset();
+	MatchShotsFired = 0;
+	MatchShotsHit = 0;
+	MatchDamageDealt = 0.f;
+	MatchDamageTaken = 0.f;
+	MatchPropsDestroyed = 0;
+	MatchVehiclesDestroyed = 0;
 
 	// Saved settings (pause menu): bot count for the next match and bot difficulty.
 	RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
@@ -229,15 +248,22 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: UITest option on, UI screenshots will be saved."));
 	}
 
+	// Optional map URL option: ?ReviewTest=1 checks the review fixes (menu restart, vehicle score, key rebinding).
+	bReviewTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("ReviewTest")) == TEXT("1");
+	if (bReviewTestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: ReviewTest option on, review self-test will run."));
+	}
+
 	UE_LOG(LogPD, Log, TEXT("APDGameMode: init done, developer mode=%d."), bDeveloperMode ? 1 : 0);
 }
 
 void APDGameMode::StartPlay()
 {
 	Super::StartPlay();
-	if (bUITestEnabled)
+	if (bUITestEnabled || bReviewTestEnabled)
 	{
-		// The UI test keeps running while the pause menu pauses the game.
+		// The UI test and the review test keep running while the pause menu pauses the game.
 		SetTickableWhenPaused(true);
 	}
 	LoadStats();
@@ -361,6 +387,17 @@ void APDGameMode::Tick(float DeltaSeconds)
 	UpdateDevTest(DeltaSeconds);
 	UpdateBotShowcase(DeltaSeconds);
 	UpdateUITest(DeltaSeconds);
+	UpdateReviewTest(DeltaSeconds);
+
+	// Floating score popups: drop the old ones (the HUD repaints when the count changes).
+	if (ScorePopups.Num() > 0)
+	{
+		if (const UWorld* World = GetWorld())
+		{
+			const double Now = World->GetTimeSeconds();
+			ScorePopups.RemoveAll([Now](const FPDScorePopup& Popup) { return Now - Popup.WorldTime > ScorePopupLifetime; });
+		}
+	}
 
 	// Survival: the run ends when the player dies.
 	if (IsSurvival() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.5f)
@@ -550,6 +587,13 @@ void APDGameMode::SpawnTestBots()
 		// Battle map: one bot per "Bot" PlayerStart, facing the player start. Extra bots cycle through
 		// the starts and step sideways so they do not spawn inside each other.
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: spawning %d bots at %d 'Bot' PlayerStarts."), TestBotCount, BotStarts.Num());
+		// Remember the start transforms for random (out-of-sight) respawns and survival waves.
+		BotSpawnPool.Reset();
+		for (const APlayerStart* Start : BotStarts)
+		{
+			const FTransform PoolTransform(FRotator(0.f, Start->GetActorRotation().Yaw, 0.f), Start->GetActorLocation() + FVector(0.f, 0.f, FMath::Max(0.f, BotSpawnZOffset)));
+			BotSpawnPool.Add(PoolTransform);
+		}
 		for (int32 Index = 0; Index < TestBotCount; ++Index)
 		{
 			APlayerStart* Start = BotStarts[Index % BotStarts.Num()];
@@ -576,7 +620,7 @@ void APDGameMode::SpawnTestBots()
 			const int32 SlotIndex = BotSlots.AddDefaulted();
 			BotSlots[SlotIndex].Transform = SpawnTransform;
 			BotSlots[SlotIndex].Archetype = Index % PDBotArchetypeCount;
-			if (APDCharacter* Bot = SpawnBotAtTransform(SpawnTransform, BotSlots[SlotIndex].Archetype))
+			if (APDCharacter* Bot = SpawnBotAtTransform(SpawnTransform, BotSlots[SlotIndex].Archetype, true))
 			{
 				BotSlots[SlotIndex].Pawn = Bot;
 				SpawnedBots.Add(Bot);
@@ -612,7 +656,7 @@ void APDGameMode::SpawnTestBots()
 			const int32 SlotIndex = BotSlots.AddDefaulted();
 			BotSlots[SlotIndex].Transform = SpawnTransform;
 			BotSlots[SlotIndex].Archetype = Index % PDBotArchetypeCount;
-			if (APDCharacter* Bot = SpawnBotAtTransform(SpawnTransform, BotSlots[SlotIndex].Archetype))
+			if (APDCharacter* Bot = SpawnBotAtTransform(SpawnTransform, BotSlots[SlotIndex].Archetype, true))
 			{
 				BotSlots[SlotIndex].Pawn = Bot;
 				SpawnedBots.Add(Bot);
@@ -768,7 +812,7 @@ float APDGameMode::GetMOABCooldownRemaining() const
 	return FMath::Max(0.f, MOABCooldown - (World->GetTimeSeconds() - LastMOABTime));
 }
 
-APDCharacter* APDGameMode::SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex)
+APDCharacter* APDGameMode::SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex, bool bGiveSpawnProtection)
 {
 	UWorld* World = GetWorld();
 	if (World == nullptr || BotClass == nullptr)
@@ -808,6 +852,23 @@ APDCharacter* APDGameMode::SpawnBotAtTransform(const FTransform& SpawnTransform,
 		if (Health->IsDead())
 		{
 			HandleBotDied(nullptr);
+		}
+		// Spawn protection: a bot cannot be hurt for a short time after it appears.
+		if (bGiveSpawnProtection && !Health->IsDead())
+		{
+			Health->SetInvulnerable(true);
+			TWeakObjectPtr<APDCharacter> WeakBot(Bot);
+			FTimerHandle ProtectHandle;
+			World->GetTimerManager().SetTimer(ProtectHandle, FTimerDelegate::CreateWeakLambda(this, [WeakBot]()
+			{
+				if (APDCharacter* BotPtr = WeakBot.Get())
+				{
+					if (UPDHealthComponent* BotHealth = BotPtr->FindComponentByClass<UPDHealthComponent>())
+					{
+						BotHealth->SetInvulnerable(false);
+					}
+				}
+			}), PDSpawnProtectionSeconds, false);
 		}
 	}
 
@@ -873,6 +934,9 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			++PlayerKills;
 			PlayerScore += 100;
 			UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
+			// Score popup at the dead bot and a health pickup where it fell.
+			AddScorePopup(100, Bot->GetActorLocation());
+			SpawnHealthPickup(Bot->GetActorLocation());
 
 			// Kill reward: full reserve ammo back (also to the hidden driver while the player is in a vehicle).
 			if (APDCharacter* PlayerChar = GetPlayerCharacter())
@@ -929,6 +993,7 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			bSurvivalWavePending = true;
 			World->GetTimerManager().SetTimer(SurvivalWaveTimer, FTimerDelegate::CreateWeakLambda(this, [this]() { StartNextSurvivalWave(); }), 3.f, false);
 			UE_LOG(LogPD, Log, TEXT("PDGameMode: survival wave %d cleared, next wave in 3.0s."), SurvivalWave);
+			PlayPlayerCue2D(EPDAudioCue::WaveClear);
 		}
 	}
 }
@@ -942,12 +1007,115 @@ void APDGameMode::StartNextSurvivalWave()
 	}
 	++SurvivalWave;
 	bSurvivalWavePending = true;
-	for (int32 SlotIndex = 0; SlotIndex < BotSlots.Num(); ++SlotIndex)
+	UWorld* World = GetWorld();
+
+	// Remove the dead wave (bots and their AI controllers).
+	for (TObjectPtr<APawn>& Entry : SpawnedBots)
 	{
-		RespawnBotSlot(SlotIndex);
+		if (IsValid(Entry))
+		{
+			if (AController* BotController = Entry->GetController())
+			{
+				BotController->Destroy();
+			}
+			Entry->Destroy();
+		}
+	}
+	SpawnedBots.Reset();
+	for (FPDBotSlot& OldSlot : BotSlots)
+	{
+		if (World != nullptr)
+		{
+			World->GetTimerManager().ClearTimer(OldSlot.RespawnTimer);
+		}
+	}
+	BotSlots.Reset();
+
+	// Scale the wave: one more bot each wave (max 8), archetypes rotate (more Rushers and Snipers mix in)
+	// and every bot spawns at a random bot start the player cannot see.
+	FVector PlayerLocation = FVector::ZeroVector;
+	if (const APDCharacter* PlayerChar = GetPlayerCharacter())
+	{
+		PlayerLocation = PlayerChar->GetActorLocation();
+	}
+	const int32 WaveBots = FMath::Clamp(TestBotCount + SurvivalWave - 1, PDMinRequestedBots, PDMaxSurvivalBots);
+	for (int32 Index = 0; Index < WaveBots; ++Index)
+	{
+		const int32 Archetype = (Index + SurvivalWave - 1) % PDBotArchetypeCount;
+		const float AngleRad = (2.f * PI * Index) / FMath::Max(WaveBots, 1) + SurvivalWave;
+		const FVector Fallback = PlayerLocation + FVector(FMath::Cos(AngleRad), FMath::Sin(AngleRad), 0.f) * BotSpawnRadius + FVector(0.f, 0.f, FMath::Max(0.f, BotSpawnZOffset));
+		const FTransform SpawnTransform = PickBotSpawnTransform(Fallback);
+		const int32 SlotIndex = BotSlots.AddDefaulted();
+		BotSlots[SlotIndex].Transform = SpawnTransform;
+		BotSlots[SlotIndex].Archetype = Archetype;
+		if (APDCharacter* Bot = SpawnBotAtTransform(SpawnTransform, Archetype, true))
+		{
+			BotSlots[SlotIndex].Pawn = Bot;
+			SpawnedBots.Add(Bot);
+		}
 	}
 	bSurvivalWavePending = false;
+	PlayPlayerCue2D(EPDAudioCue::WaveStart);
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: survival wave %d started (%d bots)."), SurvivalWave, BotSlots.Num());
+}
+
+FTransform APDGameMode::PickBotSpawnTransform(const FVector& Fallback)
+{
+	const APDCharacter* PlayerChar = GetPlayerCharacter();
+	FVector Location = Fallback;
+	float FaceYaw = 0.f;
+	if (BotSpawnPool.Num() > 0)
+	{
+		// Prefer a start the player cannot see and that is not right next to the player.
+		TArray<int32> HiddenIndexes;
+		const FVector PlayerLocation = PlayerChar ? PlayerChar->GetActorLocation() : FVector::ZeroVector;
+		for (int32 Index = 0; Index < BotSpawnPool.Num(); ++Index)
+		{
+			const FVector Loc = BotSpawnPool[Index].GetLocation();
+			if (PlayerChar != nullptr && FVector::Dist2D(Loc, PlayerLocation) >= PDMinHiddenSpawnDistance && IsLocationHiddenFromPlayer(Loc))
+			{
+				HiddenIndexes.Add(Index);
+			}
+		}
+		const int32 Pick = HiddenIndexes.Num() > 0 ? HiddenIndexes[FMath::RandHelper(HiddenIndexes.Num())] : FMath::RandHelper(BotSpawnPool.Num());
+		Location = BotSpawnPool[Pick].GetLocation();
+		FaceYaw = BotSpawnPool[Pick].Rotator().Yaw;
+		// Small random offset so bots that share a start do not stand inside each other.
+		const float OffsetAngle = FMath::FRandRange(0.f, 2.f * PI);
+		Location += FVector(FMath::Cos(OffsetAngle), FMath::Sin(OffsetAngle), 0.f) * FMath::FRandRange(0.f, 140.f);
+	}
+	if (PlayerChar != nullptr)
+	{
+		FaceYaw = (PlayerChar->GetActorLocation() - Location).Rotation().Yaw;
+	}
+	return FTransform(FRotator(0.f, FaceYaw, 0.f), Location);
+}
+
+bool APDGameMode::IsLocationHiddenFromPlayer(const FVector& Location) const
+{
+	const UWorld* World = GetWorld();
+	const APDCharacter* PlayerChar = GetPlayerCharacter();
+	if (World == nullptr || PlayerChar == nullptr)
+	{
+		return true;
+	}
+	const FVector Eye = PlayerChar->GetFirstPersonCameraLocation();
+	const FVector Target = Location + FVector(0.f, 0.f, 60.f);
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(PDBotSpawnSight), false, PlayerChar);
+	FHitResult Hit;
+	// A blocked line means the player cannot see the spawn point.
+	return World->LineTraceSingleByChannel(Hit, Eye, Target, PDChannels::WeaponTrace, QueryParams);
+}
+
+void APDGameMode::PlayPlayerCue2D(EPDAudioCue Cue) const
+{
+	if (const APDCharacter* PlayerChar = GetPlayerCharacter())
+	{
+		if (UPDAudioManagerComponent* Audio = PlayerChar->GetAudioManager())
+		{
+			Audio->PlayCue2D(Cue);
+		}
+	}
 }
 
 int32 APDGameMode::GetComboCount() const
@@ -960,7 +1128,71 @@ int32 APDGameMode::GetComboCount() const
 	return (World->GetTimeSeconds() - ComboLastTime) <= 3.0 ? DestructionCombo : 0;
 }
 
-void APDGameMode::NotifyDestruction(int32 Props, int32 Vehicles)
+float APDGameMode::GetComboTimeRemaining() const
+{
+	const UWorld* World = GetWorld();
+	if (World == nullptr || DestructionCombo <= 0)
+	{
+		return 0.f;
+	}
+	return FMath::Clamp(3.f - static_cast<float>(World->GetTimeSeconds() - ComboLastTime), 0.f, 3.f);
+}
+
+void APDGameMode::AddScorePopup(int32 Points, const FVector& Location)
+{
+	if (Points <= 0 || MatchPhase != EPDMatchPhase::Playing)
+	{
+		return;
+	}
+	if (const UWorld* World = GetWorld())
+	{
+		FPDScorePopup Popup;
+		Popup.Points = Points;
+		Popup.Location = Location;
+		Popup.WorldTime = World->GetTimeSeconds();
+		ScorePopups.Add(Popup);
+		if (ScorePopups.Num() > PDMaxScorePopups)
+		{
+			ScorePopups.RemoveAt(0, ScorePopups.Num() - PDMaxScorePopups);
+		}
+	}
+}
+
+void APDGameMode::SpawnHealthPickup(const FVector& Location)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+	ActivePickups.RemoveAll([](const TWeakObjectPtr<APDHealthPickup>& Pickup) { return !Pickup.IsValid(); });
+	while (ActivePickups.Num() >= PDMaxHealthPickups)
+	{
+		if (APDHealthPickup* Oldest = ActivePickups[0].Get())
+		{
+			Oldest->Destroy();
+		}
+		ActivePickups.RemoveAt(0);
+	}
+	// Drop the pickup onto the ground under the dead bot (fall back to the bot position when nothing is below).
+	FVector DropLocation = Location;
+	FHitResult GroundHit;
+	FCollisionQueryParams GroundParams(SCENE_QUERY_STAT(PDHealthPickupDrop), false);
+	if (World->LineTraceSingleByChannel(GroundHit, Location + FVector(0.f, 0.f, 40.f), Location - FVector(0.f, 0.f, 400.f), ECC_Visibility, GroundParams))
+	{
+		DropLocation = GroundHit.ImpactPoint + FVector(0.f, 0.f, 45.f);
+	}
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	APDHealthPickup* Pickup = World->SpawnActor<APDHealthPickup>(APDHealthPickup::StaticClass(), DropLocation, FRotator::ZeroRotator, SpawnParams);
+	if (Pickup != nullptr)
+	{
+		ActivePickups.Add(Pickup);
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: health pickup spawned at (%.0f,%.0f,%.0f) active=%d."), DropLocation.X, DropLocation.Y, DropLocation.Z, ActivePickups.Num());
+	}
+}
+
+void APDGameMode::NotifyDestruction(int32 Props, int32 Vehicles, const FVector& Location)
 {
 	UWorld* World = GetWorld();
 	if (World == nullptr || MatchPhase != EPDMatchPhase::Playing || (Props <= 0 && Vehicles <= 0))
@@ -972,8 +1204,53 @@ void APDGameMode::NotifyDestruction(int32 Props, int32 Vehicles)
 	ComboLastTime = Now;
 	PropsDestroyedTotal += Props;
 	VehiclesDestroyedTotal += Vehicles;
-	PlayerScore += (Props * 10 + Vehicles * 250) * DestructionCombo;
+	MatchPropsDestroyed += Props;
+	MatchVehiclesDestroyed += Vehicles;
+	const int32 Points = (Props * 10 + Vehicles * 250) * DestructionCombo;
+	PlayerScore += Points;
+	AddScorePopup(Points, Location);
 	UE_LOG(LogPD, Verbose, TEXT("PDGameMode: destruction +%d props, +%d vehicles, combo x%d, score %d."), Props, Vehicles, DestructionCombo, PlayerScore);
+}
+
+void APDGameMode::NotifyPlayerShot()
+{
+	if (MatchPhase == EPDMatchPhase::Playing)
+	{
+		++MatchShotsFired;
+	}
+}
+
+void APDGameMode::NotifyPlayerShotHit()
+{
+	if (MatchPhase == EPDMatchPhase::Playing)
+	{
+		++MatchShotsHit;
+	}
+}
+
+void APDGameMode::NotifyPlayerDamageDealt(float Amount)
+{
+	if (MatchPhase == EPDMatchPhase::Playing && Amount > 0.f)
+	{
+		MatchDamageDealt += Amount;
+	}
+}
+
+void APDGameMode::NotifyPlayerDamageTaken(float Amount)
+{
+	if (MatchPhase == EPDMatchPhase::Playing && Amount > 0.f)
+	{
+		MatchDamageTaken += Amount;
+	}
+}
+
+int32 APDGameMode::GetAccuracyPercent() const
+{
+	if (MatchShotsFired <= 0)
+	{
+		return 0;
+	}
+	return FMath::Clamp(FMath::RoundToInt(100.f * static_cast<float>(MatchShotsHit) / static_cast<float>(MatchShotsFired)), 0, 100);
 }
 
 int32 APDGameMode::DamageVehiclesInRadius(const FVector& Origin, float Radius, float Damage, AActor* Causer)
@@ -1028,6 +1305,7 @@ void APDGameMode::GetStatsLines(TArray<FString>& OutLines) const
 	OutLines.Reset();
 	OutLines.Add(FString::Printf(TEXT("Matches  %d      Total kills  %d"), MatchesPlayed, TotalKills));
 	OutLines.Add(FString::Printf(TEXT("Props destroyed  %d      Vehicles destroyed  %d"), PropsDestroyedTotal, VehiclesDestroyedTotal));
+	OutLines.Add(FString::Printf(TEXT("Total score  %d      Damage taken  %d"), TotalScore, TotalDamageTaken));
 	OutLines.Add(TEXT(""));
 	static const TCHAR* const DifficultyNames[3] = { TEXT("Easy"), TEXT("Normal"), TEXT("Hard") };
 	for (int32 Index = 0; Index < 3; ++Index)
@@ -1068,7 +1346,13 @@ void APDGameMode::RespawnBotSlot(int32 SlotIndex)
 	}
 	Slot.Pawn = nullptr;
 
-	APDCharacter* NewBot = SpawnBotAtTransform(Slot.Transform, Slot.Archetype);
+	// Spawn safety: a bot respawn (not in Survival) comes back at a bot start the player cannot see.
+	if (!IsSurvival())
+	{
+		Slot.Transform = PickBotSpawnTransform(Slot.Transform.GetLocation());
+	}
+
+	APDCharacter* NewBot = SpawnBotAtTransform(Slot.Transform, Slot.Archetype, true);
 	if (NewBot == nullptr)
 	{
 		// Spawn failed (class missing): try again after the delay.
@@ -1595,6 +1879,131 @@ void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 }
 
 
+// ?ReviewTest=1: checks the review fixes. (1) Restart from the pause menu closes the menu, the stats page,
+// the mouse cursor and the pause. (2) One blast destroys a vehicle and scores 250 once; a second blast
+// on the wreck scores nothing. (3) Key rebinding: Reload R -> T -> R. (4) The controls page opens and closes.
+// Logs PDReview: SELFTEST PASS/FAIL.
+void APDGameMode::UpdateReviewTest(float DeltaSeconds)
+{
+	if (!bReviewTestEnabled || ReviewTestPhase >= 5)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APDPlayerController* PC = World ? Cast<APDPlayerController>(World->GetFirstPlayerController()) : nullptr;
+	if (World == nullptr || PC == nullptr)
+	{
+		return;
+	}
+	ReviewTestTime += DeltaSeconds;
+	switch (ReviewTestPhase)
+	{
+	case 0:
+		if (ReviewTestTime < 2.0f)
+		{
+			break;
+		}
+		// Menu + stats page open, then Restart from the menu: everything must be closed again.
+		PC->RestartFromMenuForTest();
+		bReviewMenuOk = !PC->IsPauseMenuOpen() && !PC->IsStatsPageOpen() && !PC->bShowMouseCursor && !World->IsPaused();
+		UE_LOG(LogPD, Log, TEXT("PDReview: menu restart ok=%d (menu=%d stats=%d cursor=%d paused=%d)"),
+			bReviewMenuOk ? 1 : 0, PC->IsPauseMenuOpen() ? 1 : 0, PC->IsStatsPageOpen() ? 1 : 0, PC->bShowMouseCursor ? 1 : 0, World->IsPaused() ? 1 : 0);
+		ReviewTestTime = 0.f;
+		ReviewTestPhase = 1;
+		break;
+	case 1:
+	{
+		if (ReviewTestTime < 0.8f)
+		{
+			break;
+		}
+		// Destroy one vehicle with a blast: score +250 once and vehicles destroyed +1; a second blast scores nothing.
+		APDVehicle* Target = nullptr;
+		for (TActorIterator<APDVehicle> It(World); It; ++It)
+		{
+			if (IsValid(*It) && !It->IsDestroyedVehicle())
+			{
+				Target = *It;
+				break;
+			}
+		}
+		if (Target == nullptr)
+		{
+			bReviewScoreOk = false;
+			UE_LOG(LogPD, Warning, TEXT("PDReview: no intact vehicle for the score test."));
+			ReviewTestPhase = 4;
+			break;
+		}
+		ReviewScoreBefore = PlayerScore;
+		ReviewVehiclesBefore = VehiclesDestroyedTotal;
+		const FVector TargetLocation = Target->GetActorLocation();
+		const int32 HitsFirst = DamageVehiclesInRadius(TargetLocation, 60.f, 5000.f, nullptr);
+		const int32 ScoreAfterFirst = PlayerScore;
+		const int32 HitsSecond = DamageVehiclesInRadius(TargetLocation, 60.f, 5000.f, nullptr);
+		const int32 ScoreAfterSecond = PlayerScore;
+		const bool bDestroyed = IsValid(Target) && Target->IsDestroyedVehicle();
+		bReviewScoreOk = bDestroyed && HitsFirst == 1 && HitsSecond == 0
+			&& (ScoreAfterFirst - ReviewScoreBefore) == 250 && ScoreAfterSecond == ScoreAfterFirst
+			&& (VehiclesDestroyedTotal - ReviewVehiclesBefore) == 1;
+		UE_LOG(LogPD, Log, TEXT("PDReview: vehicle blast ok=%d destroyed=%d hits=%d+%d score=%d->%d->%d vehiclesTotal=%d->%d"),
+			bReviewScoreOk ? 1 : 0, bDestroyed ? 1 : 0, HitsFirst, HitsSecond, ReviewScoreBefore, ScoreAfterFirst, ScoreAfterSecond, ReviewVehiclesBefore, VehiclesDestroyedTotal);
+		ReviewTestTime = 0.f;
+		ReviewTestPhase = 2;
+		break;
+	}
+	case 2:
+	{
+		if (ReviewTestTime < 0.4f)
+		{
+			break;
+		}
+		// Key rebinding: Reload R -> T -> R.
+		bReviewRebindOk = PC->RebindKeyForTest(7, EKeys::T) && PC->GetBoundKey(7) == EKeys::T;
+		const bool bRestored = PC->RebindKeyForTest(7, EKeys::R) && PC->GetBoundKey(7) == EKeys::R;
+		bReviewRebindOk = bReviewRebindOk && bRestored;
+		UE_LOG(LogPD, Log, TEXT("PDReview: rebind ok=%d"), bReviewRebindOk ? 1 : 0);
+		// Controls page: open, save a screenshot with the HUD, then the menu closes it again.
+		PC->OpenControlsPageForTest();
+		FScreenshotRequest::RequestScreenshot(FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDUIControls.png")), true, false);
+		UE_LOG(LogPD, Log, TEXT("PDReview: controls page screenshot requested."));
+		ReviewTestTime = 0.f;
+		ReviewTestPhase = 3;
+		break;
+	}
+	case 3:
+		if (ReviewTestTime < 0.9f)
+		{
+			break;
+		}
+	{
+		const bool bPageOpen = PC->IsControlsPageOpen();
+		PC->ClosePauseMenuForTest();
+		bReviewControlsOk = bPageOpen && !PC->IsControlsPageOpen() && !PC->IsPauseMenuOpen() && !PC->bShowMouseCursor;
+		UE_LOG(LogPD, Log, TEXT("PDReview: controls page ok=%d"), bReviewControlsOk ? 1 : 0);
+		ReviewTestTime = 0.f;
+		ReviewTestPhase = 4;
+		break;
+	}
+	case 4:
+		if (ReviewTestTime < 0.3f)
+		{
+			break;
+		}
+		if (bReviewMenuOk && bReviewScoreOk && bReviewRebindOk && bReviewControlsOk)
+		{
+			UE_LOG(LogPD, Log, TEXT("PDReview: SELFTEST PASS menu=1 score=1 rebind=1 controls=1"));
+		}
+		else
+		{
+			UE_LOG(LogPD, Warning, TEXT("PDReview: SELFTEST FAIL menu=%d score=%d rebind=%d controls=%d"),
+				bReviewMenuOk ? 1 : 0, bReviewScoreOk ? 1 : 0, bReviewRebindOk ? 1 : 0, bReviewControlsOk ? 1 : 0);
+		}
+		UE_LOG(LogPD, Log, TEXT("PDReview: test done"));
+		ReviewTestPhase = 5;
+		break;
+	}
+}
+
 void APDGameMode::LoadStats()
 {
 	for (int32 Index = 0; Index < 3; ++Index)
@@ -1608,6 +2017,8 @@ void APDGameMode::LoadStats()
 	MatchesPlayed = 0;
 	PropsDestroyedTotal = 0;
 	VehiclesDestroyedTotal = 0;
+	TotalScore = 0;
+	TotalDamageTaken = 0;
 	if (!UGameplayStatics::DoesSaveGameExist(PDGameSaveSlotName, 0))
 	{
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: no saved stats yet."));
@@ -1636,6 +2047,8 @@ void APDGameMode::LoadStats()
 	MatchesPlayed = FMath::Max(0, Loaded->MatchesPlayed);
 	PropsDestroyedTotal = FMath::Max(0, Loaded->PropsDestroyed);
 	VehiclesDestroyedTotal = FMath::Max(0, Loaded->VehiclesDestroyed);
+	TotalScore = FMath::Max(0, Loaded->TotalScore);
+	TotalDamageTaken = FMath::Max(0, Loaded->TotalDamageTaken);
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: stats loaded best(Normal)=%d besttime(Normal)=%.1f total=%d matches=%d props=%d vehicles=%d"),
 		BestKillsByDifficulty[1], BestTimeByDifficulty[1], TotalKills, MatchesPlayed, PropsDestroyedTotal, VehiclesDestroyedTotal);
 }
@@ -1656,6 +2069,8 @@ void APDGameMode::SaveStats() const
 	SaveObject->MatchesPlayed = MatchesPlayed;
 	SaveObject->PropsDestroyed = PropsDestroyedTotal;
 	SaveObject->VehiclesDestroyed = VehiclesDestroyedTotal;
+	SaveObject->TotalScore = TotalScore;
+	SaveObject->TotalDamageTaken = TotalDamageTaken;
 	if (!UGameplayStatics::SaveGameToSlot(SaveObject, PDGameSaveSlotName, 0))
 	{
 		UE_LOG(LogPD, Warning, TEXT("PDGameMode: failed to save stats to slot %s."), PDGameSaveSlotName);
@@ -1715,10 +2130,13 @@ void APDGameMode::EndMatch()
 		BestScoreByDifficulty[DifficultySlot] = PlayerScore;
 	}
 	TotalKills += PlayerKills;
+	TotalScore += PlayerScore;
+	TotalDamageTaken += FMath::RoundToInt(MatchDamageTaken);
 	++MatchesPlayed;
 	SaveStats();
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended mode=%s kills=%d wave=%d score=%d time=%.1f newbest=%d"),
-		IsSurvival() ? TEXT("survival") : TEXT("killtarget"), PlayerKills, SurvivalWave, PlayerScore, LastMatchTimeSeconds, bNewBest ? 1 : 0);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended mode=%s kills=%d wave=%d score=%d time=%.1f newbest=%d accuracy=%d dealt=%.0f taken=%.0f props=%d vehicles=%d"),
+		IsSurvival() ? TEXT("survival") : TEXT("killtarget"), PlayerKills, SurvivalWave, PlayerScore, LastMatchTimeSeconds, bNewBest ? 1 : 0,
+		GetAccuracyPercent(), MatchDamageDealt, MatchDamageTaken, MatchPropsDestroyed, MatchVehiclesDestroyed);
 }
 
 void APDGameMode::RestartMatch()
@@ -1776,6 +2194,21 @@ void APDGameMode::RestartMatch()
 	PlayerScore = 0;
 	DestructionCombo = 0;
 	ComboLastTime = -1000.0;
+	ScorePopups.Reset();
+	MatchShotsFired = 0;
+	MatchShotsHit = 0;
+	MatchDamageDealt = 0.f;
+	MatchDamageTaken = 0.f;
+	MatchPropsDestroyed = 0;
+	MatchVehiclesDestroyed = 0;
+	for (const TWeakObjectPtr<APDHealthPickup>& Pickup : ActivePickups)
+	{
+		if (APDHealthPickup* OldPickup = Pickup.Get())
+		{
+			OldPickup->Destroy();
+		}
+	}
+	ActivePickups.Reset();
 	SurvivalWave = 1;
 	bSurvivalWavePending = false;
 	World->GetTimerManager().ClearTimer(SurvivalWaveTimer);

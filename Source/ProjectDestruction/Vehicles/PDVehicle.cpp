@@ -685,7 +685,7 @@ void APDVehicle::FireTankCannon()
 	if (GameMode != nullptr)
 	{
 		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
-		GameMode->NotifyDestruction(BlastProps, 0);
+		GameMode->NotifyDestruction(BlastProps, 0, BlastCenter);
 	}
 	if (bHitBot)
 	{
@@ -750,7 +750,7 @@ void APDVehicle::DestroyVehicle()
 	{
 		if (APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
 		{
-			GameMode->NotifyDestruction(0, 1);
+			GameMode->NotifyDestruction(0, 1, GetActorLocation());
 		}
 	}
 
@@ -823,7 +823,9 @@ void APDVehicle::Tick(float DeltaSeconds)
 		return;
 	}
 	// Ignore the F press that entered the vehicle in this same frame.
-	if (!bTestInput && PC->WasInputKeyJustPressed(EKeys::F) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
+	const APDPlayerController* PDController = Cast<APDPlayerController>(PC);
+	const FKey ExitKey = PDController ? PDController->GetVehicleKey() : EKeys::F;
+	if (!bTestInput && PC->WasInputKeyJustPressed(ExitKey) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
 	{
 		ExitVehicle(PC);
 		return;

@@ -8,6 +8,7 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
+#include "PDGameMode.h"
 #include "ProjectDestruction.h"
 #include "TimerManager.h"
 #include "FX/PDBullet.h"
@@ -483,6 +484,17 @@ void UPDWeaponComponent::FireShot()
 		const bool bFirstPerson = Pawn != nullptr && Pawn->IsPlayerControlled();
 		Audio->PlayGunfire(MuzzleLocation, bFirstPerson);
 		Audio->PlayShellCasing(MuzzleLocation);
+	}
+	// Accuracy stat: one shot per trigger pull for the player weapon.
+	if (const APawn* ShooterPawn = GetOwnerPawn())
+	{
+		if (ShooterPawn->IsPlayerControlled())
+		{
+			if (APDGameMode* GameMode = GetWorld() ? GetWorld()->GetAuthGameMode<APDGameMode>() : nullptr)
+			{
+				GameMode->NotifyPlayerShot();
+			}
+		}
 	}
 
 	// Visual FX: muzzle flash, ejected casing, then the travelling bullet(s).

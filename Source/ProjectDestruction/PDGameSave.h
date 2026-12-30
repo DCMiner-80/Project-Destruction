@@ -53,4 +53,12 @@ public:
 	/** Vehicles destroyed by the player in all matches. */
 	UPROPERTY()
 	int32 VehiclesDestroyed = 0;
+
+	/** Score of all finished matches together. */
+	UPROPERTY()
+	int32 TotalScore = 0;
+
+	/** Damage the player took in all finished matches together (rounded to whole points). */
+	UPROPERTY()
+	int32 TotalDamageTaken = 0;
 };

@@ -3,7 +3,7 @@
 # then a short match session (kill target 1, test kill at 2 s), a vehicle self-test session, a developer
 # mode self-test session, a showcase bot session, a survival mode session, a RestartTest session, a
 # melee Rusher session and a UI test session (HUD, pause menu, stats page and end screen screenshots).
-# 58 checks in total (22 main, 3 match, 9 vehicle, 5 dev, 4 showcase, 4 survival, 3 restart, 3 melee, 5 ui).
+# 65 checks in total (23 main, 3 match, 9 vehicle, 5 dev, 4 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
@@ -13,6 +13,7 @@
 # Restart run hooks: ?Bots=0 ?RestartTest=1 ?AutoQuit=8 (RestartMatch at 2 s must use the saved bot count, not ?Bots=0).
 # Melee run hooks: ?Bots=5 ?AutoQuit=18 (archetype 4 = Rusher: bot 4 reaches the idle player and lands a melee hit).
 # UI run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?UITest=1 ?AutoQuit=16 (saves Saved/Screenshots/PDUIHud.png, PDUIMenu.png, PDUIStats.png and PDUIEnd.png, then ends the survival match).
+# Review run hooks: ?Bots=2 ?Mode=0 ?ReviewTest=1 ?AutoQuit=10 (Restart from the pause menu closes menu, stats page, cursor and pause; one blast destroys a vehicle and scores 250 once; Reload R -> T -> R; controls page opens and closes; logs PDReview: SELFTEST PASS/FAIL).
 # Usage: Tools/pd_smoke_test.sh [seconds]   (default 45)
 # Exit code 0 = all checks passed, 1 = at least one check failed.
 set -u
@@ -60,6 +61,7 @@ check     "bot archetypes"          "PDBotAIController: .* archetype [0-3]"
 check     "bot appearance built"    "PDBotAppearance: attached [0-9]+ parts"
 check     "player kill counted"     "PDGameMode: player kill #1"
 check     "ammo refilled"           "PDWeapon: ammo refilled"
+check     "health pickup spawned"   "PDGameMode: health pickup spawned"
 check     "bot wave respawn"        "PDGameMode: bot respawned at slot"
 check     "sticky mine spawned"     "PDGameMode: StickyTest spawned sticky"
 check     "sticky mine stuck"       "PDThrowable: sticky mine stuck to"
@@ -206,6 +208,7 @@ if kill -0 "$SUPID" 2>/dev/null; then kill -9 "$SUPID" 2>/dev/null; taskkill //I
 echo "Survival log: $SURLOG ($(wc -l < "$SURLOG" 2>/dev/null || echo 0) lines, ran ${suwaited}s)"
 check     "survival wave cleared" "PDGameMode: survival wave 1 cleared" "$SURLOG"
 check     "survival wave 2 started" "PDGameMode: survival wave 2 started" "$SURLOG"
+check     "survival wave 2 scales to 2 bots" "PDGameMode: survival wave 2 started \(2 bots\)" "$SURLOG"
 TOTAL=$((TOTAL + 1))
 if [ "$sukilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$SURLOG"; then
   echo "PASS  survival run exits by AutoQuit"; PASSED=$((PASSED + 1))
@@ -288,6 +291,37 @@ else
 fi
 check_not "ui run no errors"       "Error: " "$UILOG"
 
+# Tenth short run: review self-test (menu restart closes everything, a destroyed vehicle scores 250 once, key rebinding, controls page).
+REVIEW_DUR=10
+RVLOG="$(cygpath -u "$TEMP")/pd_smoke_review.log"
+rm -f "$RVLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=2?Mode=0?ReviewTest=1?AutoQuit=$REVIEW_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$RVLOG")" >/dev/null 2>&1 &
+RVPID=$!
+rvwaited=0
+while kill -0 "$RVPID" 2>/dev/null && [ "$rvwaited" -lt $((REVIEW_DUR + 60)) ]; do sleep 1; rvwaited=$((rvwaited + 1)); done
+rvkilled=0
+if kill -0 "$RVPID" 2>/dev/null; then kill -9 "$RVPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; rvkilled=1; fi
+
+echo "Review log: $RVLOG ($(wc -l < "$RVLOG" 2>/dev/null || echo 0) lines, ran ${rvwaited}s)"
+TOTAL=$((TOTAL + 1))
+if grep -Eq "PDReview: SELFTEST PASS" "$RVLOG" && ! grep -Eq "PDReview: SELFTEST FAIL" "$RVLOG"; then
+  echo "PASS  review selftest pass"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  review selftest pass"; FAIL=1
+fi
+check     "review test done"       "PDReview: test done" "$RVLOG"
+check     "review key rebind"      "PDCharacter: rebound action Reload from R to T" "$RVLOG"
+TOTAL=$((TOTAL + 1))
+if [ "$rvkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$RVLOG"; then
+  echo "PASS  review run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  review run exits by AutoQuit"; FAIL=1
+fi
+check_not "review run no errors"    "Error: " "$RVLOG"
+
 echo "Checks passed: $PASSED/$TOTAL"
 if [ "$FAIL" -eq 0 ]; then
   echo "RESULT: PASS"
@@ -302,5 +336,6 @@ else
   echo "Restart log: $RLOG"
   echo "Melee log: $MELEELOG"
   echo "UI log: $UILOG"
+  echo "Review log: $RVLOG"
 fi
 exit "$FAIL"

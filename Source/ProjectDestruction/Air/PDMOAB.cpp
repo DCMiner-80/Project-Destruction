@@ -282,7 +282,7 @@ void APDMOAB::Explode(const FVector& GroundPoint, const FVector& GroundNormal, c
 	if (GameMode != nullptr)
 	{
 		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
-		GameMode->NotifyDestruction(DestroyedActors, 0);
+		GameMode->NotifyDestruction(DestroyedActors, 0, Center);
 	}
 	if (DamagedVehicles > 0)
 	{

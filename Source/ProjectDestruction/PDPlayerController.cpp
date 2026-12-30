@@ -5,6 +5,7 @@
 #include "Camera/CameraComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerInput.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Misc/ConfigCacheIni.h"
@@ -13,6 +14,7 @@
 #include "ProjectDestruction.h"
 #include "UObject/ConstructorHelpers.h"
 #include "UI/PDHUDWidget.h"
+#include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
 namespace
@@ -22,6 +24,15 @@ namespace
 	const TCHAR* PDInvertYKey = TEXT("InvertLookY");
 	const TCHAR* PDFieldOfViewKey = TEXT("FieldOfView");
 	const TCHAR* PDVolumeKey = TEXT("Volume");
+	const TCHAR* PDVideoSection = TEXT("PD.Video");
+	const TCHAR* PDRenderScaleKey = TEXT("RenderScale");
+	const TCHAR* PDFpsLimitKey = TEXT("FPSLimit");
+	constexpr int32 PDMinRenderScale = 50;
+	constexpr int32 PDMaxRenderScale = 100;
+	constexpr int32 PDRenderScaleStep = 10;
+	/** FPS limit choices; 0 = no limit. */
+	const int32 PDFpsCapOptions[] = { 0, 30, 60, 90, 120, 144, 240 };
+	constexpr int32 PDFpsCapOptionCount = UE_ARRAY_COUNT(PDFpsCapOptions);
 	constexpr float PDMinLookSensitivity = 0.1f;
 	constexpr float PDMaxLookSensitivity = 5.f;
 	constexpr float PDSensitivityStep = 0.1f;
@@ -44,14 +55,31 @@ namespace
 		PDRowInvertY = 2,
 		PDRowFOV = 3,
 		PDRowVolume = 4,
-		PDRowGameMode = 5,
-		PDRowBots = 6,
-		PDRowDifficulty = 7,
-		PDRowDeveloperMode = 8,
-		PDRowStats = 9,
-		PDRowRestart = 10,
-		PDRowQuit = 11,
-		PDRowCount = 12
+		PDRowRenderScale = 5,
+		PDRowFpsCap = 6,
+		PDRowGameMode = 7,
+		PDRowBots = 8,
+		PDRowDifficulty = 9,
+		PDRowDeveloperMode = 10,
+		PDRowControls = 11,
+		PDRowStats = 12,
+		PDRowRestart = 13,
+		PDRowQuit = 14,
+		PDRowCount = 15
+	};
+
+	/** Rebindable action indices (order matches APDPlayerController::KeyBindings). */
+	enum EPDKeyBinding : int32
+	{
+		PDKeyVehicle = 0,
+		PDKeyMOAB = 1,
+		PDKeyFrag = 2,
+		PDKeySticky = 3,
+		PDKeyProne = 4,
+		PDKeyDive = 5,
+		PDKeySlide = 6,
+		PDKeyReload = 7,
+		PDKeyCount = 8
 	};
 
 	const TCHAR* PDGetDifficultyName(int32 Index)
@@ -85,6 +113,7 @@ APDPlayerController::APDPlayerController()
 	PrimaryActorTick.bTickEvenWhenPaused = true;
 	bShouldPerformFullTickWhenPaused = true;
 	bShowMouseCursor = false;
+	InitKeyBindings();
 
 	static ConstructorHelpers::FClassFinder<UPDHUDWidget> HudBlueprint(TEXT("/Game/PD/UI/WBP_PD_HUD.WBP_PD_HUD_C"));
 	if (HudBlueprint.Succeeded())
@@ -97,6 +126,8 @@ void APDPlayerController::BeginPlay()
 {
 	Super::BeginPlay();
 	LoadInputOptions();
+	LoadKeyBindings();
+	LoadVideoOptions();
 	ApplyMasterVolume();
 
 	if (IsLocalController())
@@ -231,6 +262,220 @@ void APDPlayerController::ApplyMasterVolume()
 	}
 }
 
+// ------------------------------------------------------------------ Video options (render scale, FPS limit)
+
+void APDPlayerController::LoadVideoOptions()
+{
+	int32 LoadedScale = RenderScalePercent;
+	if (GConfig && GConfig->GetInt(PDVideoSection, PDRenderScaleKey, LoadedScale, GGameUserSettingsIni))
+	{
+		RenderScalePercent = FMath::Clamp(LoadedScale, PDMinRenderScale, PDMaxRenderScale);
+	}
+	int32 LoadedFps = PDFpsCapOptions[0];
+	if (GConfig && GConfig->GetInt(PDVideoSection, PDFpsLimitKey, LoadedFps, GGameUserSettingsIni))
+	{
+		FpsCapIndex = 0;
+		for (int32 Index = 0; Index < PDFpsCapOptionCount; ++Index)
+		{
+			if (PDFpsCapOptions[Index] == LoadedFps)
+			{
+				FpsCapIndex = Index;
+				break;
+			}
+		}
+	}
+	ApplyVideoOptions();
+	UE_LOG(LogPD, Log, TEXT("PDInput: video RenderScale=%d FPSLimit=%d."), RenderScalePercent, PDFpsCapOptions[FpsCapIndex]);
+}
+
+void APDPlayerController::ApplyVideoOptions() const
+{
+	if (IConsoleVariable* ScreenVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage")))
+	{
+		ScreenVar->Set(FMath::Clamp(RenderScalePercent, PDMinRenderScale, PDMaxRenderScale), ECVF_SetByGameSetting);
+	}
+	if (IConsoleVariable* FpsVar = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
+	{
+		const int32 Cap = PDFpsCapOptions[FMath::Clamp(FpsCapIndex, 0, PDFpsCapOptionCount - 1)];
+		FpsVar->Set(static_cast<float>(Cap), ECVF_SetByGameSetting);
+	}
+}
+
+void APDPlayerController::SaveVideoOptions() const
+{
+	if (GConfig)
+	{
+		GConfig->SetInt(PDVideoSection, PDRenderScaleKey, RenderScalePercent, GGameUserSettingsIni);
+		GConfig->SetInt(PDVideoSection, PDFpsLimitKey, PDFpsCapOptions[FMath::Clamp(FpsCapIndex, 0, PDFpsCapOptionCount - 1)], GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+}
+
+// ------------------------------------------------------------------ Key bindings
+
+void APDPlayerController::InitKeyBindings()
+{
+	KeyBindings.Reset();
+	auto Add = [this](const FKey& DefaultKey, const TCHAR* ConfigKey, const TCHAR* Label, const TCHAR* ActionName)
+	{
+		FPDKeyBinding Binding;
+		Binding.Key = DefaultKey;
+		Binding.DefaultKey = DefaultKey;
+		Binding.ConfigKey = ConfigKey;
+		Binding.Label = Label;
+		Binding.ActionName = ActionName;
+		KeyBindings.Add(Binding);
+	};
+	Add(EKeys::F, TEXT("Key_Vehicle"), TEXT("Enter / exit vehicle"), TEXT(""));
+	Add(EKeys::B, TEXT("Key_MOAB"), TEXT("MOAB air support"), TEXT(""));
+	Add(EKeys::G, TEXT("Key_Frag"), TEXT("Frag grenade"), TEXT("Lethal"));
+	Add(EKeys::Q, TEXT("Key_Sticky"), TEXT("Sticky mine"), TEXT("Tactical"));
+	Add(EKeys::Z, TEXT("Key_Prone"), TEXT("Prone"), TEXT("Prone"));
+	Add(EKeys::C, TEXT("Key_Dive"), TEXT("Dive"), TEXT("Dive"));
+	Add(EKeys::LeftControl, TEXT("Key_Slide"), TEXT("Slide"), TEXT("Slide"));
+	Add(EKeys::R, TEXT("Key_Reload"), TEXT("Reload"), TEXT("Reload"));
+}
+
+void APDPlayerController::LoadKeyBindings()
+{
+	for (FPDKeyBinding& Binding : KeyBindings)
+	{
+		FString Loaded;
+		if (GConfig && Binding.ConfigKey && GConfig->GetString(PDInputSection, Binding.ConfigKey, Loaded, GGameUserSettingsIni))
+		{
+			const FKey LoadedKey(*Loaded);
+			if (LoadedKey.IsValid())
+			{
+				Binding.Key = LoadedKey;
+			}
+		}
+	}
+}
+
+void APDPlayerController::SaveKeyBinding(int32 Index) const
+{
+	if (GConfig && KeyBindings.IsValidIndex(Index) && KeyBindings[Index].ConfigKey)
+	{
+		GConfig->SetString(PDInputSection, KeyBindings[Index].ConfigKey, *KeyBindings[Index].Key.GetFName().ToString(), GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+}
+
+bool APDPlayerController::ApplyKeyBinding(int32 Index, const FKey& NewKey)
+{
+	if (!KeyBindings.IsValidIndex(Index) || !NewKey.IsValid())
+	{
+		return false;
+	}
+	const FPDKeyBinding& Binding = KeyBindings[Index];
+	if (Binding.ActionName == nullptr || Binding.ActionName[0] == '\0')
+	{
+		// Directly polled key (vehicle, MOAB): the player controller keeps it.
+		KeyBindings[Index].Key = NewKey;
+		return true;
+	}
+	APDCharacter* Char = Cast<APDCharacter>(GetPawn());
+	if (Char == nullptr)
+	{
+		if (const APDVehicle* Vehicle = Cast<APDVehicle>(GetPawn()))
+		{
+			Char = Vehicle->GetDriverCharacter();
+		}
+	}
+	if (Char == nullptr || !Char->RebindInputKey(FName(Binding.ActionName), Binding.Key, NewKey))
+	{
+		return false;
+	}
+	KeyBindings[Index].Key = NewKey;
+	return true;
+}
+
+void APDPlayerController::ApplyKeyBindingsToPawn()
+{
+	APDCharacter* Char = Cast<APDCharacter>(GetPawn());
+	if (Char == nullptr)
+	{
+		return;
+	}
+	for (const FPDKeyBinding& Binding : KeyBindings)
+	{
+		if (Binding.ActionName != nullptr && Binding.ActionName[0] != '\0' && Binding.Key != Binding.DefaultKey)
+		{
+			Char->RebindInputKey(FName(Binding.ActionName), Binding.DefaultKey, Binding.Key);
+		}
+	}
+}
+
+void APDPlayerController::RebindKey(int32 Index, const FKey& NewKey)
+{
+	if (!KeyBindings.IsValidIndex(Index) || !NewKey.IsValid())
+	{
+		return;
+	}
+	const FKey OldKey = KeyBindings[Index].Key;
+	if (NewKey == OldKey)
+	{
+		UE_LOG(LogPD, Log, TEXT("PDInput: %s stays %s."), KeyBindings[Index].Label, *NewKey.GetDisplayName().ToString());
+		return;
+	}
+	// Swap: an action that already uses NewKey takes OldKey.
+	for (int32 Other = 0; Other < KeyBindings.Num(); ++Other)
+	{
+		if (Other != Index && KeyBindings[Other].Key == NewKey)
+		{
+			if (ApplyKeyBinding(Other, OldKey))
+			{
+				SaveKeyBinding(Other);
+				UE_LOG(LogPD, Log, TEXT("PDInput: bound %s to %s (swapped)."), KeyBindings[Other].Label, *OldKey.GetDisplayName().ToString());
+			}
+		}
+	}
+	if (ApplyKeyBinding(Index, NewKey))
+	{
+		SaveKeyBinding(Index);
+		UE_LOG(LogPD, Log, TEXT("PDInput: bound %s to %s."), KeyBindings[Index].Label, *NewKey.GetDisplayName().ToString());
+	}
+	else
+	{
+		UE_LOG(LogPD, Warning, TEXT("PDInput: could not bind %s to %s (no player character or input asset)."), KeyBindings[Index].Label, *NewKey.GetDisplayName().ToString());
+	}
+}
+
+void APDPlayerController::RebuildControlsPageLines()
+{
+	ControlsPageLines.Reset();
+	for (const FPDKeyBinding& Binding : KeyBindings)
+	{
+		ControlsPageLines.Add(FString::Printf(TEXT("%s:  %s"), Binding.Label, *Binding.Key.GetDisplayName().ToString()));
+	}
+}
+
+FKey APDPlayerController::GetBoundKey(int32 Index) const
+{
+	return KeyBindings.IsValidIndex(Index) ? KeyBindings[Index].Key : FKey();
+}
+
+FKey APDPlayerController::GetVehicleKey() const
+{
+	return GetBoundKey(PDKeyVehicle);
+}
+
+FKey APDPlayerController::GetMOABKey() const
+{
+	return GetBoundKey(PDKeyMOAB);
+}
+
+FString APDPlayerController::GetControlHintLine() const
+{
+	auto KeyName = [this](int32 Index)
+	{
+		const FKey Key = GetBoundKey(Index);
+		return Key.IsValid() ? Key.GetDisplayName().ToString() : FString(TEXT("?"));
+	};
+	return FString::Printf(TEXT("%s ENTER VEHICLE    %s MOAB    %s FRAG   %s STICKY    %s PRONE   %s DIVE    SHIFT SPRINT   %s SLIDE    ESC MENU"),
+		*KeyName(PDKeyVehicle), *KeyName(PDKeyMOAB), *KeyName(PDKeyFrag), *KeyName(PDKeySticky), *KeyName(PDKeyProne), *KeyName(PDKeyDive), *KeyName(PDKeySlide));
+}
+
 void APDPlayerController::GetPauseMenuRowRect(const FVector2D& ViewportSize, int32 Row, FVector2D& OutMin, FVector2D& OutMax) const
 {
 	const float UIScale = FMath::Clamp(static_cast<float>(ViewportSize.Y) / 1080.f, 0.6f, 2.5f);
@@ -244,7 +489,7 @@ void APDPlayerController::GetPauseMenuRowRect(const FVector2D& ViewportSize, int
 
 bool APDPlayerController::IsPauseActionRow(int32 Row) const
 {
-	return Row == PDRowResume || Row == PDRowStats || Row == PDRowRestart || Row == PDRowQuit;
+	return Row == PDRowResume || Row == PDRowControls || Row == PDRowStats || Row == PDRowRestart || Row == PDRowQuit;
 }
 
 // ------------------------------------------------------------------ Pause / settings menu
@@ -257,6 +502,78 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 
 	if (bPauseMenuOpen)
 	{
+		// Controls page (key bindings): Up/Down select, Enter capture a key, Esc back.
+		if (bControlsPageOpen)
+		{
+			const bool bMouseKey = Key == EKeys::MouseX || Key == EKeys::MouseY || Key == EKeys::Mouse2D
+				|| Key == EKeys::LeftMouseButton || Key == EKeys::RightMouseButton || Key == EKeys::MiddleMouseButton;
+			if (bWaitingForKey)
+			{
+				if (bPressed && !bMouseKey)
+				{
+					if (Key == EKeys::Escape)
+					{
+						bWaitingForKey = false;
+						UE_LOG(LogPD, Log, TEXT("PDInput: key capture cancelled."));
+					}
+					else
+					{
+						bWaitingForKey = false;
+						RebindKey(ControlsPageIndex, Key);
+					}
+					RebuildControlsPageLines();
+					NotifyPauseMenuChanged();
+				}
+				return true;
+			}
+			if (Key == EKeys::Escape)
+			{
+				if (bPressed)
+				{
+					bControlsPageOpen = false;
+					bWaitingForKey = false;
+					RebuildPauseMenuLines();
+					NotifyPauseMenuChanged();
+					UE_LOG(LogPD, Log, TEXT("PDInput: controls page closed."));
+				}
+				return true;
+			}
+			if (bPressed || bRepeat)
+			{
+				if (Key == EKeys::Up || Key == EKeys::W)
+				{
+					if (bPressed)
+					{
+						ControlsPageIndex = (ControlsPageIndex - 1 + PDKeyCount) % PDKeyCount;
+						RebuildControlsPageLines();
+						NotifyPauseMenuChanged();
+					}
+					return true;
+				}
+				if (Key == EKeys::Down || Key == EKeys::S)
+				{
+					if (bPressed)
+					{
+						ControlsPageIndex = (ControlsPageIndex + 1) % PDKeyCount;
+						RebuildControlsPageLines();
+						NotifyPauseMenuChanged();
+					}
+					return true;
+				}
+				if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+				{
+					if (bPressed)
+					{
+						bWaitingForKey = true;
+						RebuildControlsPageLines();
+						NotifyPauseMenuChanged();
+						UE_LOG(LogPD, Log, TEXT("PDInput: waiting for key for row %d."), ControlsPageIndex);
+					}
+					return true;
+				}
+			}
+			return true;
+		}
 		// Stats page: any key or click closes it and returns to the menu. (Log lines below trace how the menu closes.)
 		if (bStatsPageOpen)
 		{
@@ -365,6 +682,9 @@ void APDPlayerController::OpenPauseMenu()
 	}
 	bPauseMenuOpen = true;
 	bStatsPageOpen = false;
+	bControlsPageOpen = false;
+	bWaitingForKey = false;
+	ControlsPageIndex = 0;
 	PauseMenuItem = PDRowResume;
 	FlushPressedKeys();
 	RebuildPauseMenuLines();
@@ -387,6 +707,8 @@ void APDPlayerController::ClosePauseMenu()
 	}
 	bPauseMenuOpen = false;
 	bStatsPageOpen = false;
+	bControlsPageOpen = false;
+	bWaitingForKey = false;
 	bShowMouseCursor = false;
 	SetInputMode(FInputModeGameOnly());
 	UGameplayStatics::SetGamePaused(this, false);
@@ -411,14 +733,51 @@ void APDPlayerController::OpenStatsPageForTest()
 	UE_LOG(LogPD, Log, TEXT("PDUITest: stats page open."));
 }
 
+void APDPlayerController::OpenControlsPageForTest()
+{
+	if (!bPauseMenuOpen)
+	{
+		OpenPauseMenu();
+	}
+	bControlsPageOpen = true;
+	bWaitingForKey = false;
+	ControlsPageIndex = 0;
+	RebuildControlsPageLines();
+	NotifyPauseMenuChanged();
+	UE_LOG(LogPD, Log, TEXT("PDUITest: controls page open."));
+}
+
 void APDPlayerController::ClosePauseMenuForTest()
 {
 	bStatsPageOpen = false;
+	bControlsPageOpen = false;
+	bWaitingForKey = false;
 	ClosePauseMenu();
+}
+
+void APDPlayerController::RestartFromMenuForTest()
+{
+	if (!bPauseMenuOpen)
+	{
+		OpenPauseMenu();
+	}
+	// Also open the stats page: the restart must reset it together with the menu, the cursor and the pause.
+	bStatsPageOpen = true;
+	RestartMatch();
+}
+
+bool APDPlayerController::RebindKeyForTest(int32 Index, const FKey& NewKey)
+{
+	RebindKey(Index, NewKey);
+	return GetBoundKey(Index) == NewKey;
 }
 
 void APDPlayerController::HandlePauseMenuClick()
 {
+	if (bControlsPageOpen)
+	{
+		return;
+	}
 	int32 ViewX = 0;
 	int32 ViewY = 0;
 	GetViewportSize(ViewX, ViewY);
@@ -484,10 +843,16 @@ void APDPlayerController::RebuildPauseMenuLines()
 	PauseMenuLines.Add(FString::Printf(TEXT("Invert Y: %s"), bInvertLookY ? TEXT("On") : TEXT("Off")));
 	PauseMenuLines.Add(FString::Printf(TEXT("Field of View: %.0f"), GetFieldOfView()));
 	PauseMenuLines.Add(FString::Printf(TEXT("Volume: %.0f%%"), GetMasterVolume() * 100.f));
+	PauseMenuLines.Add(FString::Printf(TEXT("Render Scale: %d%%"), RenderScalePercent));
+	{
+		const int32 FpsCap = PDFpsCapOptions[FMath::Clamp(FpsCapIndex, 0, PDFpsCapOptionCount - 1)];
+		PauseMenuLines.Add(FpsCap > 0 ? FString::Printf(TEXT("FPS Limit: %d"), FpsCap) : FString(TEXT("FPS Limit: Off")));
+	}
 	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode (next match): %s"), (GameMode && GameMode->IsSurvival()) ? TEXT("Survival") : TEXT("Kill Target")));
 	PauseMenuLines.Add(FString::Printf(TEXT("Bots (next match): %d"), BotCount));
 	PauseMenuLines.Add(FString::Printf(TEXT("Difficulty: %s"), PDGetDifficultyName(DifficultyIndex)));
 	PauseMenuLines.Add(FString::Printf(TEXT("Developer Mode: %s"), (GameMode && GameMode->IsDeveloperMode()) ? TEXT("On") : TEXT("Off")));
+	PauseMenuLines.Add(TEXT("Controls (Key Bindings)"));
 	PauseMenuLines.Add(TEXT("Show Stats"));
 	PauseMenuLines.Add(TEXT("Restart Match"));
 	PauseMenuLines.Add(TEXT("Quit Game"));
@@ -541,6 +906,24 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 			UE_LOG(LogPD, Log, TEXT("PDInput: Volume=%.2f"), MasterVolume);
 		}
 		break;
+	case PDRowRenderScale:
+		if (Direction != 0)
+		{
+			RenderScalePercent = FMath::Clamp(RenderScalePercent + PDRenderScaleStep * Direction, PDMinRenderScale, PDMaxRenderScale);
+			ApplyVideoOptions();
+			SaveVideoOptions();
+			UE_LOG(LogPD, Log, TEXT("PDInput: RenderScale=%d"), RenderScalePercent);
+		}
+		break;
+	case PDRowFpsCap:
+		if (Direction != 0)
+		{
+			FpsCapIndex = FMath::Clamp(FpsCapIndex + Direction, 0, PDFpsCapOptionCount - 1);
+			ApplyVideoOptions();
+			SaveVideoOptions();
+			UE_LOG(LogPD, Log, TEXT("PDInput: FPSLimit=%d"), PDFpsCapOptions[FpsCapIndex]);
+		}
+		break;
 	case PDRowGameMode:
 		if (GameMode && Direction != 0)
 		{
@@ -584,6 +967,14 @@ void APDPlayerController::ActivatePauseItem()
 	{
 	case PDRowResume:
 		ClosePauseMenu();
+		break;
+	case PDRowControls:
+		bControlsPageOpen = true;
+		bWaitingForKey = false;
+		ControlsPageIndex = 0;
+		RebuildControlsPageLines();
+		NotifyPauseMenuChanged();
+		UE_LOG(LogPD, Log, TEXT("PDInput: controls page open."));
 		break;
 	case PDRowStats:
 		bStatsPageOpen = !bStatsPageOpen;
@@ -663,6 +1054,7 @@ void APDPlayerController::CreateAndBindHUD()
 		HUDWidget->BindToCharacter(Char);
 	}
 	ApplyFieldOfView();
+	ApplyKeyBindingsToPawn();
 
 	// Developer mode (unlimited ammo, no death) follows every new player pawn. Safe for vehicles / missing pawns.
 	if (const UWorld* World = GetWorld())

@@ -124,13 +124,17 @@ void APDCharacter::Tick(float DeltaSeconds)
 	{
 		if (APlayerController* PC = Cast<APlayerController>(GetController()))
 		{
-			if (PC->WasInputKeyJustPressed(EKeys::B))
+			// Rebindable keys come from the player controller (pause menu Controls page).
+			const APDPlayerController* PDController = Cast<APDPlayerController>(PC);
+			const FKey MOABKey = PDController ? PDController->GetMOABKey() : EKeys::B;
+			const FKey VehicleKey = PDController ? PDController->GetVehicleKey() : EKeys::F;
+			if (PC->WasInputKeyJustPressed(MOABKey))
 			{
 				Input_MOABStarted(FInputActionValue());
 			}
 
-			// F key: enter the nearest free vehicle (exit while driving / flying is polled by APDVehicle).
-			if (PC->WasInputKeyJustPressed(EKeys::F))
+			// Vehicle key: enter the nearest free vehicle (exit while driving / flying is polled by APDVehicle).
+			if (PC->WasInputKeyJustPressed(VehicleKey))
 			{
 				APDVehicle::TryEnterNearest(this, PC);
 			}
@@ -202,6 +206,40 @@ void APDCharacter::PawnClientRestart()
 			}
 		}
 	}
+}
+
+bool APDCharacter::RebindInputKey(const FName& ActionName, const FKey& OldKey, const FKey& NewKey)
+{
+	UInputAction* Action = nullptr;
+	if (ActionName == FName(TEXT("Lethal"))) { Action = IA_Lethal; }
+	else if (ActionName == FName(TEXT("Tactical"))) { Action = IA_Tactical; }
+	else if (ActionName == FName(TEXT("Prone"))) { Action = IA_Prone; }
+	else if (ActionName == FName(TEXT("Dive"))) { Action = IA_Dive; }
+	else if (ActionName == FName(TEXT("Slide"))) { Action = IA_Slide; }
+	else if (ActionName == FName(TEXT("Reload"))) { Action = IA_Reload; }
+	if (Action == nullptr || DefaultMappingContext == nullptr)
+	{
+		return false;
+	}
+	// The mapping context is a shared asset: a new pawn may apply a key that is already mapped, so skip duplicates.
+	const bool bAlreadyMapped = DefaultMappingContext->GetMappings().ContainsByPredicate(
+		[Action, &NewKey](const FEnhancedActionKeyMapping& Mapping) { return Mapping.Action == Action && Mapping.Key == NewKey; });
+	DefaultMappingContext->UnmapKey(Action, OldKey);
+	if (!bAlreadyMapped)
+	{
+		DefaultMappingContext->MapKey(Action, NewKey);
+	}
+	// Re-add the context so the Enhanced Input subsystem rebuilds its mapping table.
+	if (const APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		if (UEnhancedInputLocalPlayerSubsystem* Subsystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()))
+		{
+			Subsystem->RemoveMappingContext(DefaultMappingContext);
+			Subsystem->AddMappingContext(DefaultMappingContext, DefaultMappingPriority);
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDCharacter: rebound action %s from %s to %s."), *ActionName.ToString(), *OldKey.GetDisplayName().ToString(), *NewKey.GetDisplayName().ToString());
+	return true;
 }
 
 void APDCharacter::NotifyControllerChanged()

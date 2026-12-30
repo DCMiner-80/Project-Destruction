@@ -9,6 +9,8 @@ class APawn;
 class AController;
 class APlayerController;
 class APDCharacter;
+class APDHealthPickup;
+enum class EPDAudioCue : uint8;
 
 /** Bot difficulty preset. APDBotAIController scales reaction time, aim spread and damage from it. */
 UENUM(BlueprintType)
@@ -43,6 +45,14 @@ struct FPDBotSlot
 	TWeakObjectPtr<APDCharacter> Pawn;
 	FTimerHandle RespawnTimer;
 	bool bCountedDead = false;
+};
+
+/** One floating score popup (for example +250 at a destroyed vehicle). Plain C++ data. */
+struct FPDScorePopup
+{
+	int32 Points = 0;
+	FVector Location = FVector::ZeroVector;
+	double WorldTime = 0.0;
 };
 
 /**
@@ -122,6 +132,16 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	int32 GetComboCount() const;
 
+	/** Seconds left in the current combo window (0 = no combo, 3 = just started). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetComboTimeRemaining() const;
+
+	/** Lifetime of a score popup in seconds (used by the game mode cleanup and the HUD). */
+	static constexpr double ScorePopupLifetime = 1.2;
+
+	/** Recent score popups (max 10, ScorePopupLifetime seconds). The HUD draws them at their world location. */
+	const TArray<FPDScorePopup>& GetScorePopups() const { return ScorePopups; }
+
 	/** Match type: KillTarget or Survival. */
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	EPDGameModeType GetGameModeType() const { return GameModeType; }
@@ -141,11 +161,53 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	int32 GetBestScore() const;
 
-	/** Adds score for destroyed props / destroyed vehicles with a 3 s combo multiplier (max x10). Destroyed vehicles are reported by DestroyVehicle only, so a blast that kills a vehicle does not score it twice. */
-	void NotifyDestruction(int32 Props, int32 Vehicles);
+	/** Adds score for destroyed props / destroyed vehicles with a 3 s combo multiplier (max x10). Destroyed vehicles are reported by DestroyVehicle only, so a blast that kills a vehicle does not score it twice. Location is where the score popup shows. */
+	void NotifyDestruction(int32 Props, int32 Vehicles, const FVector& Location);
 
 	/** Damages every intact vehicle within Radius of Origin with linear falloff 1.0 -> 0.25. Returns the number hit. */
 	int32 DamageVehiclesInRadius(const FVector& Origin, float Radius, float Damage, AActor* Causer);
+
+	// ---- End-of-match stats (reset by RestartMatch) ----
+
+	/** Player weapon trigger pulls this match (accuracy = hits / shots). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchShotsFired() const { return MatchShotsFired; }
+
+	/** Player bullets that hit a pawn this match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchShotsHit() const { return MatchShotsHit; }
+
+	/** Shot accuracy in percent (0..100, 0 when no shot was fired). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetAccuracyPercent() const;
+
+	/** Damage the player dealt to bots this match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetMatchDamageDealt() const { return MatchDamageDealt; }
+
+	/** Damage the player character took this match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetMatchDamageTaken() const { return MatchDamageTaken; }
+
+	/** Props destroyed by the player this match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchPropsDestroyed() const { return MatchPropsDestroyed; }
+
+	/** Vehicles destroyed by the player this match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchVehiclesDestroyed() const { return MatchVehiclesDestroyed; }
+
+	/** Called by the player weapon for every trigger pull. */
+	void NotifyPlayerShot();
+
+	/** Called by a player bullet that hit a pawn. */
+	void NotifyPlayerShotHit();
+
+	/** Called by the health component when the player damaged a bot. */
+	void NotifyPlayerDamageDealt(float Amount);
+
+	/** Called by the health component when the player character was damaged. */
+	void NotifyPlayerDamageTaken(float Amount);
 
 	// ---- Match loop ----
 
@@ -287,8 +349,8 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
 	float BotSpawnZOffset = 100.f;
 
-	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). Also used by the vehicle self-test. */
-	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex);
+	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). Also used by the vehicle self-test. bGiveSpawnProtection makes the bot invulnerable for 0.5 s after spawn (slot bots). */
+	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex, bool bGiveSpawnProtection = false);
 
 private:
 	UPROPERTY(Transient)
@@ -340,8 +402,26 @@ private:
 	/** Destroys all showcase bots and clears the list. */
 	void DestroyShowcaseBots();
 
-	/** Starts the next survival wave: respawns every bot slot and increments SurvivalWave. */
+	/** Starts the next survival wave: one more bot than the last wave (max 8), shifted archetypes and spawn points out of the player's sight. */
 	void StartNextSurvivalWave();
+
+	/** Adds a floating score popup at Location (keeps at most 10). */
+	void AddScorePopup(int32 Points, const FVector& Location);
+
+	/** Spawns a health pickup at Location and keeps at most 6 alive (the oldest one is removed). */
+	void SpawnHealthPickup(const FVector& Location);
+
+	/** Picks a random "Bot" start the player cannot see, facing the player; returns Fallback (without the random start offset) when the map has no bot starts. */
+	FTransform PickBotSpawnTransform(const FVector& Fallback);
+
+	/** True when something blocks the line from the player camera to the point (also true when there is no player). */
+	bool IsLocationHiddenFromPlayer(const FVector& Location) const;
+
+	/** Plays a 2D alert cue on the player character (safe with no player). */
+	void PlayPlayerCue2D(EPDAudioCue Cue) const;
+
+	/** ?ReviewTest=1: checks that Restart from the pause menu closes everything, a destroyed vehicle scores 250 once, and key rebinding works. Logs PDReview: SELFTEST PASS/FAIL. */
+	void UpdateReviewTest(float DeltaSeconds);
 
 	/** Difficulty index 0..2 of the current Difficulty setting. */
 	int32 GetDifficultySlot() const { return FMath::Clamp(static_cast<int32>(Difficulty), 0, 2); }
@@ -383,6 +463,32 @@ private:
 	int32 DestructionCombo = 0;
 	double ComboLastTime = -1000.0;
 
+	// Floating score popups and per-match stats (shown on the end screen).
+	TArray<FPDScorePopup> ScorePopups;
+	int32 MatchShotsFired = 0;
+	int32 MatchShotsHit = 0;
+	float MatchDamageDealt = 0.f;
+	float MatchDamageTaken = 0.f;
+	int32 MatchPropsDestroyed = 0;
+	int32 MatchVehiclesDestroyed = 0;
+
+	// Health pickups dropped by dead bots.
+	TArray<TWeakObjectPtr<APDHealthPickup>> ActivePickups;
+
+	// "Bot" PlayerStart transforms used for random spawns (out-of-sight respawns and survival waves).
+	TArray<FTransform> BotSpawnPool;
+
+	// ?ReviewTest=1 state.
+	bool bReviewTestEnabled = false;
+	float ReviewTestTime = 0.f;
+	int32 ReviewTestPhase = 0;
+	int32 ReviewScoreBefore = 0;
+	int32 ReviewVehiclesBefore = 0;
+	bool bReviewMenuOk = false;
+	bool bReviewScoreOk = false;
+	bool bReviewRebindOk = false;
+	bool bReviewControlsOk = false;
+
 	// Cached save data (UPDGameSave).
 	int32 BestKillsByDifficulty[3] = { 0, 0, 0 };
 	float BestTimeByDifficulty[3] = { 0.f, 0.f, 0.f };
@@ -392,6 +498,8 @@ private:
 	int32 MatchesPlayed = 0;
 	int32 PropsDestroyedTotal = 0;
 	int32 VehiclesDestroyedTotal = 0;
+	int32 TotalScore = 0;
+	int32 TotalDamageTaken = 0;
 
 	// ?VehicleTest=1 state.
 	float VehicleTestTime = 0.f;

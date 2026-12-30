@@ -87,6 +87,11 @@ void UPDAudioManagerComponent::BeginPlay()
 		AddDefaultCue(CueSettings, EPDAudioCue::Reload, TEXT("/Game/PD/Audio/SC_Reload.SC_Reload"), 0.9f, 0.97f, 1.03f, 0.05f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Slide, TEXT("/Game/PD/Audio/SC_Slide.SC_Slide"), 0.9f, 0.97f, 1.03f, 0.1f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Mantle, TEXT("/Game/PD/Audio/SC_Mantle.SC_Mantle"), 0.9f, 0.97f, 1.03f, 0.1f);
+		// Alert cues reuse the generated waves at other pitches: low health beep, wave start / clear tones, pickup blip.
+		AddDefaultCue(CueSettings, EPDAudioCue::LowHealth, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 0.6f, 0.50f, 0.55f, 1.0f);
+		AddDefaultCue(CueSettings, EPDAudioCue::WaveStart, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 0.72f, 0.78f, 0.2f);
+		AddDefaultCue(CueSettings, EPDAudioCue::WaveClear, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 1.28f, 1.34f, 0.2f);
+		AddDefaultCue(CueSettings, EPDAudioCue::Pickup, TEXT("/Game/PD/Audio/SC_Reload.SC_Reload"), 0.9f, 1.2f, 1.3f, 0.1f);
 	}
 }
 
@@ -179,6 +184,29 @@ void UPDAudioManagerComponent::PlayHeadshotChime(FVector /*Location*/)
 		Settings->Sound,
 		FinalVolume,
 		FinalPitch);
+}
+
+void UPDAudioManagerComponent::PlayCue2D(EPDAudioCue Cue, float VolumeMultiplier)
+{
+	if (!GetWorld())
+	{
+		return;
+	}
+
+	const FPDAudioCueSettings* Settings = FindCueSettings(Cue);
+	if (!Settings || !Settings->Sound)
+	{
+		return;
+	}
+
+	if (!PassRetriggerGuard(Cue, *Settings))
+	{
+		return;
+	}
+
+	const float FinalVolume = FMath::Max(0.f, VolumeMultiplier * Settings->VolumeMultiplier);
+	const float FinalPitch = FMath::Max(PDMinPitchClamp, NextPitch(*Settings));
+	UGameplayStatics::SpawnSound2D(this, Settings->Sound, FinalVolume, FinalPitch);
 }
 
 const FPDAudioCueSettings* UPDAudioManagerComponent::FindCueSettings(EPDAudioCue Cue) const

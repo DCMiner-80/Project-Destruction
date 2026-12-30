@@ -20,7 +20,11 @@ enum class EPDAudioCue : uint8
 	HeadshotChime,
 	Reload,
 	Slide,
-	Mantle
+	Mantle,
+	LowHealth,
+	WaveStart,
+	WaveClear,
+	Pickup
 };
 
 /** Per-cue sound and variation settings. */
@@ -48,7 +52,7 @@ struct FPDAudioCueSettings
 namespace PDAudioCues
 {
 	/** Number of entries in EPDAudioCue. Used to size the fixed retrigger-guard array. Keep the enum above and this in sync. */
-	inline constexpr int32 Count = static_cast<int32>(EPDAudioCue::Mantle) + 1;
+	inline constexpr int32 Count = static_cast<int32>(EPDAudioCue::Pickup) + 1;
 }
 
 /**
@@ -86,6 +90,10 @@ public:
 	/** Headshot confirm chime. Played in 2D so the shooter hears it clearly. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Audio")
 	void PlayHeadshotChime(FVector Location);
+
+	/** Plays a cue in 2D (no attenuation) with the cue's own volume and pitch settings. Used for alerts such as low health and wave start. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Audio")
+	void PlayCue2D(EPDAudioCue Cue, float VolumeMultiplier = 1.f);
 
 	/** Sound asset and variation settings per cue. Assign assets on the component defaults or in the Blueprint. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "PD|Audio")

@@ -226,6 +226,14 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 		{
 			const bool bKilled = bWasAlive && PostHealth->IsDead();
 			Weapon->NotifyProjectileHit(bHeadshot, bKilled, Hit.ImpactPoint);
+			// Accuracy: a player bullet that hit a pawn counts as a hit.
+			if (bPawnTarget && ShooterPawn != nullptr && ShooterPawn->IsPlayerControlled())
+			{
+				if (APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
+				{
+					GameMode->NotifyPlayerShotHit();
+				}
+			}
 		}
 	}
 
@@ -288,7 +296,7 @@ void APDBullet::HandleExplosiveHit(const FHitResult& Hit)
 	if (GameMode != nullptr)
 	{
 		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
-		GameMode->NotifyDestruction(DestroyedProps, 0);
+		GameMode->NotifyDestruction(DestroyedProps, 0, ExplosionPoint);
 	}
 	FPDFX::SpawnExplosion(World, ExplosionPoint + Hit.ImpactNormal * 20.f, Radius, Params.ImpactColor);
 	FPDFX::ShakeLocalPlayers(World, ExplosionPoint, Radius * 2.2f, 5.f);

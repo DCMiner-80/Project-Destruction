@@ -387,7 +387,7 @@ void APDThrowable::Explode()
 	if (GameMode != nullptr)
 	{
 		// Destroyed vehicles report themselves from DestroyVehicle; only props are scored here.
-		GameMode->NotifyDestruction(DestroyedProps, 0);
+		GameMode->NotifyDestruction(DestroyedProps, 0, Center);
 	}
 	FPDFX::SpawnExplosion(World, Center + FVector(0.f, 0.f, 25.f), Radius, bFrag ? FLinearColor(1.f, 0.55f, 0.16f, 1.f) : FLinearColor(1.f, 0.38f, 0.12f, 1.f));
 	FPDFX::ShakeLocalPlayers(World, Center, Radius * 2.4f, 5.f);

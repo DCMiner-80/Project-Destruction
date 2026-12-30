@@ -132,7 +132,7 @@ private:
 	/** 0.25 s refresh tick: repaints only when a time-dependent value (kills, timer, MOAB seconds, flash) changed. */
 	void RefreshTimedHUD();
 
-	/** 0.05 s arc tick while a damage arc is visible: drops expired arcs and repaints. */
+	/** 0.05 s fast repaint tick while a damage arc, a score popup or the combo bar is visible: drops expired arcs and repaints. */
 	void UpdateDamageArcs();
 
 	/** Adds dynamic delegate bindings to the cached weak component pointers. */
@@ -169,7 +169,7 @@ private:
 	/** Recent hits shown as red directional arcs around the crosshair (max 4). */
 	TArray<FPDDamageArc> DamageArcs;
 
-	/** Fast timer that runs only while at least one damage arc is alive. */
+	/** Fast timer (0.05 s) that runs only while a damage arc, a score popup or the combo bar is visible. */
 	FTimerHandle DamageArcTimerHandle;
 
 	/** Last signature of time-dependent HUD values; a repaint happens only when it changes. */
