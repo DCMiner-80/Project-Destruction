@@ -3,19 +3,24 @@
 #include "Camera/CameraComponent.h"
 #include "Combat/PDHealthComponent.h"
 #include "Components/AudioComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/DamageEvents.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "EnhancedPlayerInput.h"
 #include "FX/PDFX.h"
 #include "GameFramework/PlayerController.h"
+#include "InputAction.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Movement/PDCharacter.h"
 #include "PDCoreTypes.h"
+#include "PDPlayerController.h"
 #include "ProjectDestruction.h"
 #include "Sound/SoundWave.h"
+#include "UObject/ConstructorHelpers.h"
 
 namespace
 {
@@ -34,8 +39,6 @@ namespace
 	constexpr float FlyMinZ = 150.f;
 	constexpr float FlyMaxZ = 3400.f;
 
-	constexpr float CastHalfHeight = 70.f;
-
 	// Vehicle health and damage tuning.
 	constexpr float PDVehicleCarHealth = 200.f;
 	constexpr float PDVehiclePlaneHealth = 150.f;
@@ -49,16 +52,27 @@ namespace
 	constexpr float PDVehicleTankCannonDamage = 80.f;
 	constexpr float PDVehicleTankCannonCooldown = 0.9f;
 	constexpr float PDVehicleTankCannonRange = 8000.f;
+	// Height of the tank cannon ray start above the vehicle root. A standing character capsule spans
+	// 0..176 cm, so the ray starts at torso height and a flat shot at 0 degrees hits characters on flat ground.
+	constexpr float PDVehicleTankShotHeight = 95.f;
+	constexpr float PDVehicleTankRayStartForward = 260.f;
+	// Up/down aim: mouse Y pitches the cannon (degrees, positive = up) between these limits.
+	constexpr float PDVehicleTankPitchMin = -12.f;
+	constexpr float PDVehicleTankPitchMax = 25.f;
+	// Barrel visuals: the barrel pivots around its rear end inside the turret (relative to the root).
+	constexpr float PDVehicleTankBarrelPivotX = 30.f;
+	constexpr float PDVehicleTankBarrelHeight = 205.f;
+	constexpr float PDVehicleTankBarrelHalfLength = 160.f;
 	constexpr float PDVehiclePlaneCrashSpeed = 1400.f;
 	constexpr float PDVehicleCrashCooldown = 0.35f;
 	constexpr float PDVehicleRunOverCooldown = 1.f;
 
-	/** Ground height under a point for traces that ignore one vehicle. */
+	/** Ground height under a point for traces that ignore one vehicle. Without a hit the point itself counts as ground level (the vehicle root sits on the road). */
 	float PDVehicleTraceGroundZ(UWorld* World, const FVector& Location, const AActor* Ignore)
 	{
 		if (World == nullptr)
 		{
-			return Location.Z - CastHalfHeight;
+			return Location.Z;
 		}
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleGround), false, Ignore);
 		FHitResult Hit;
@@ -66,7 +80,7 @@ namespace
 		{
 			return Hit.ImpactPoint.Z;
 		}
-		return Location.Z - CastHalfHeight;
+		return Location.Z;
 	}
 }
 
@@ -123,6 +137,14 @@ APDVehicle::APDVehicle()
 	EngineAudio->SetupAttachment(Root);
 	EngineAudio->SetRelativeLocation(FVector(0.f, 0.f, 80.f));
 	EngineAudio->SetAutoActivate(false);
+
+	// The same look action the character uses on foot: its Y value is "look up" in degrees after the
+	// player look sensitivity, so the tank aim follows the same mouse feel and invert-Y setting.
+	static ConstructorHelpers::FObjectFinder<UInputAction> LookActionFinder(TEXT("/Game/PD/Input/IA_Look.IA_Look"));
+	if (LookActionFinder.Succeeded())
+	{
+		LookAction = LookActionFinder.Object;
+	}
 }
 
 void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
@@ -140,6 +162,7 @@ void APDVehicle::BuildVisuals(int32 Kind, const FLinearColor& Paint)
 	bFlying = (Kind == 1);
 	bTank = (Kind == 2);
 	bDestroyed = false;
+	CannonPitch = 0.f;
 	VehicleMaxHealth = bFlying ? PDVehiclePlaneHealth : (bTank ? PDVehicleTankHealth : PDVehicleCarHealth);
 	VehicleHealth = VehicleMaxHealth;
 
@@ -263,6 +286,7 @@ void APDVehicle::BuildVisuals(int32 Kind, const FLinearColor& Paint)
 	if (!bFlying)
 	{
 		// Drop the parked vehicle onto the road right away, so it does not float until the first drive input.
+		// The model is built with the wheel bottom at relative Z 0, so the actor root sits on the road surface.
 		if (UWorld* World = GetWorld())
 		{
 			FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleSpawn), false, this);
@@ -270,7 +294,7 @@ void APDVehicle::BuildVisuals(int32 Kind, const FLinearColor& Paint)
 			const FVector Loc = GetActorLocation();
 			if (World->LineTraceSingleByChannel(Hit, Loc + FVector(0.f, 0.f, 150.f), Loc - FVector(0.f, 0.f, 800.f), PDChannels::WeaponTrace, Params))
 			{
-				GroundZ = Hit.ImpactPoint.Z + CastHalfHeight;
+				GroundZ = Hit.ImpactPoint.Z;
 				bHasGroundZ = true;
 				SetActorLocation(FVector(Loc.X, Loc.Y, GroundZ), false, nullptr, ETeleportType::TeleportPhysics);
 			}
@@ -415,7 +439,7 @@ void APDVehicle::ExitVehicleInternal(APlayerController* PC, bool bForce)
 	Params.AddIgnoredActor(Character);
 	const FVector CarLocation = GetActorLocation();
 	FHitResult GroundHit;
-	float ExitGroundZ = CarLocation.Z - CastHalfHeight;
+	float ExitGroundZ = CarLocation.Z;
 	if (World->LineTraceSingleByChannel(GroundHit, CarLocation + FVector(0.f, 0.f, 100.f), CarLocation - FVector(0.f, 0.f, 6000.f), PDChannels::WeaponTrace, Params))
 	{
 		ExitGroundZ = GroundHit.ImpactPoint.Z;
@@ -430,9 +454,14 @@ void APDVehicle::ExitVehicleInternal(APlayerController* PC, bool bForce)
 	CurrentSteer = 0.f;
 
 	// Try right, left, then behind the vehicle; use the first spot where the character capsule fits.
+	// The hidden driver has collision off, so GetSimpleCollisionCylinder would return 0: read the capsule directly.
 	float Radius = 34.f;
 	float HalfHeight = 88.f;
-	Character->GetSimpleCollisionCylinder(Radius, HalfHeight);
+	if (const UCapsuleComponent* Capsule = Character->GetCapsuleComponent())
+	{
+		Radius = Capsule->GetScaledCapsuleRadius();
+		HalfHeight = Capsule->GetScaledCapsuleHalfHeight();
+	}
 	const FCollisionShape Shape = FCollisionShape::MakeCapsule(Radius * 0.9f, HalfHeight * 0.9f);
 	const FVector Center(CarLocation.X, CarLocation.Y, ExitGroundZ + HalfHeight + 12.f);
 	const FVector Offsets[3] = { GetActorRightVector() * 220.f, -GetActorRightVector() * 220.f, -GetActorForwardVector() * 320.f };
@@ -578,17 +607,23 @@ void APDVehicle::FireTankCannon()
 	}
 	LastTankFireTime = Now;
 	const FVector Forward = GetActorForwardVector();
-	const FVector Start = (Barrel ? Barrel->GetComponentLocation() : GetActorLocation() + FVector(0.f, 0.f, 200.f)) + Forward * 60.f;
-	const FVector End = Start + Forward * PDVehicleTankCannonRange;
+	// The ray starts at torso height in front of the hull: a ray from the barrel (205 cm above
+	// the root) would pass over a standing character (capsule top at 176 cm). The shot then
+	// follows the cannon pitch set with mouse up/down.
+	const FVector AimDir = FRotator(CannonPitch, GetActorRotation().Yaw, 0.f).Vector();
+	const FVector BarrelCenter = Barrel ? Barrel->GetComponentLocation() : GetActorLocation() + FVector(0.f, 0.f, PDVehicleTankBarrelHeight);
+	const FVector Muzzle = BarrelCenter + AimDir * PDVehicleTankBarrelHalfLength;
+	const FVector RayStart = GetActorLocation() + Forward * PDVehicleTankRayStartForward + FVector(0.f, 0.f, PDVehicleTankShotHeight);
+	const FVector RayEnd = RayStart + AimDir * PDVehicleTankCannonRange;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleCannon), false, this);
 	if (APDCharacter* Driver = DriverCharacter.Get())
 	{
 		Params.AddIgnoredActor(Driver);
 	}
 	FHitResult Hit;
-	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, PDChannels::WeaponTrace, Params);
-	const FVector EndPoint = bHit ? Hit.ImpactPoint : End;
-	FPDFX::SpawnMuzzleFlash(World, Start, Forward, 3.f);
+	const bool bHit = World->LineTraceSingleByChannel(Hit, RayStart, RayEnd, PDChannels::WeaponTrace, Params);
+	const FVector EndPoint = bHit ? Hit.ImpactPoint : RayEnd;
+	FPDFX::SpawnMuzzleFlash(World, Muzzle, AimDir, 3.f);
 	FPDFX::ShakeLocalPlayers(World, GetActorLocation(), 1500.f, 4.f);
 	FString HitName = TEXT("none");
 	if (bHit)
@@ -604,7 +639,19 @@ void APDVehicle::FireTankCannon()
 			HitName = Hit.GetActor()->GetName();
 		}
 	}
-	UE_LOG(LogPD, Log, TEXT("PDVehicle: tank fired hit=%s"), *HitName);
+	UE_LOG(LogPD, Log, TEXT("PDVehicle: tank fired hit=%s pitch=%.0f"), *HitName, CannonPitch);
+}
+
+void APDVehicle::UpdateCannonVisual()
+{
+	if (!bTank || Barrel == nullptr)
+	{
+		return;
+	}
+	// Rotate the barrel around its rear end in the turret so the muzzle rises and falls with the aim.
+	const FVector AimDir = FRotator(CannonPitch, 0.f, 0.f).Vector();
+	Barrel->SetRelativeLocation(FVector(PDVehicleTankBarrelPivotX, 0.f, PDVehicleTankBarrelHeight) + AimDir * PDVehicleTankBarrelHalfLength);
+	Barrel->SetRelativeRotation(FRotator(90.f - CannonPitch, 0.f, 0.f));
 }
 
 void APDVehicle::DestroyVehicle()
@@ -705,12 +752,41 @@ void APDVehicle::Tick(float DeltaSeconds)
 		ExitVehicle(PC);
 		return;
 	}
-	if (bTank && !bTestInput && PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
+	if (bTank && !bTestInput)
 	{
-		FireTankCannon();
-		if (bDestroyed)
+		// Aim the cannon with the character's IA_Look value (Y is positive when the mouse moves up,
+		// the input mapping negates MouseY). Its value is the same per-frame look delta in degrees
+		// that the character applies to the view on foot, so the tank follows the same mouse feel,
+		// look sensitivity and invert-Y setting.
+		if (LookAction != nullptr)
 		{
-			return;
+			if (const UEnhancedPlayerInput* EnhancedInput = Cast<UEnhancedPlayerInput>(PC->PlayerInput))
+			{
+				const FVector2D Look = EnhancedInput->GetActionValue(LookAction).Get<FVector2D>();
+				float AimDelta = Look.Y;
+				if (const APDPlayerController* LookPC = Cast<APDPlayerController>(PC))
+				{
+					AimDelta *= LookPC->GetLookSensitivity();
+					if (LookPC->IsLookYInverted())
+					{
+						AimDelta = -AimDelta;
+					}
+				}
+				const float NewPitch = FMath::Clamp(CannonPitch + AimDelta, PDVehicleTankPitchMin, PDVehicleTankPitchMax);
+				if (!FMath::IsNearlyEqual(NewPitch, CannonPitch))
+				{
+					CannonPitch = NewPitch;
+					UpdateCannonVisual();
+				}
+			}
+		}
+		if (PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
+		{
+			FireTankCannon();
+			if (bDestroyed)
+			{
+				return;
+			}
 		}
 	}
 
@@ -781,7 +857,7 @@ void APDVehicle::Tick(float DeltaSeconds)
 			FHitResult GroundHit;
 			if (World->LineTraceSingleByChannel(GroundHit, NewLocation + FVector(0.f, 0.f, 220.f), NewLocation - FVector(0.f, 0.f, 600.f), PDChannels::WeaponTrace, Params))
 			{
-				GroundZ = GroundHit.ImpactPoint.Z + CastHalfHeight;
+				GroundZ = GroundHit.ImpactPoint.Z;
 				bHasGroundZ = true;
 			}
 			if (bHasGroundZ)
@@ -859,6 +935,7 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 	static float SelfTestTimer = 0.f;
 	static TWeakObjectPtr<APDVehicle> TestCar;
 	static TWeakObjectPtr<APDVehicle> TestPlane;
+	static TWeakObjectPtr<APDVehicle> TestTank;
 	static TWeakObjectPtr<APDCharacter> TestCharacter;
 	static FVector StepStart = FVector::ZeroVector;
 	static TWeakObjectPtr<UWorld> TestWorld;
@@ -877,7 +954,8 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 				Driven->TestSteer = 0.f;
 				Driven->bTestClimb = false;
 				Driven->bTestDescend = false;
-				Driven->ExitVehicle(PC);
+				// Force: a failed test must never leave the player inside a vehicle (even high in the plane).
+				Driven->ForceExitVehicle(PC);
 			}
 		}
 		if (APDVehicle* Car = TestCar.Get())
@@ -892,11 +970,20 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 			Plane->bTestClimb = false;
 			Plane->bTestDescend = false;
 		}
+		if (APDVehicle* Tank = TestTank.Get())
+		{
+			Tank->bTestInput = false;
+			Tank->TestThrottle = 0.f;
+			Tank->TestSteer = 0.f;
+			Tank->CannonPitch = 0.f;
+			Tank->UpdateCannonVisual();
+		}
 		Step = 0;
 		StepTime = 0.f;
 		SelfTestTimer = 0.f;
 		TestCar = nullptr;
 		TestPlane = nullptr;
+		TestTank = nullptr;
 		TestCharacter = nullptr;
 		return false;
 	};
@@ -918,6 +1005,7 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 		SelfTestTimer = 0.f;
 		TestCar = nullptr;
 		TestPlane = nullptr;
+		TestTank = nullptr;
 		TestCharacter = nullptr;
 	}
 	TestWorld = World;
@@ -989,6 +1077,8 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test start (car=%s plane=%s)."), *TestCar->GetName(), *TestPlane->GetName());
 
 		APDVehicle* Car = TestCar.Get();
+		// The spawn lane has a parked car 4.5 m ahead; move the test car to the open south alley for a straight drive.
+		Car->SetActorLocationAndRotation(FVector(-3900.f, -2300.f, 2.f), FRotator::ZeroRotator, false, nullptr, ETeleportType::TeleportPhysics);
 		const FVector CarLoc = Car->GetActorLocation();
 		PlayerChar->SetActorLocation(CarLoc - Car->GetActorRightVector() * 200.f + FVector(0.f, 0.f, 40.f), false, nullptr, ETeleportType::TeleportPhysics);
 		if (!TryEnterNearest(PlayerChar, PC) || PC->GetPawn() != Car)
@@ -1047,8 +1137,9 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 		return true;
 	}
 
+	// Steps 2..4 drive the plane; step 5 only uses the tank.
 	APDVehicle* Plane = TestPlane.Get();
-	if (!IsValid(Plane))
+	if (Step != 5 && !IsValid(Plane))
 	{
 		return Fail(TEXT("plane lost"));
 	}
@@ -1130,6 +1221,146 @@ bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, fl
 		if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
 		{
 			return Fail(TEXT("plane exit did not restore the character"));
+		}
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test plane landed and exited."));
+
+		// Tank cannon: enter the tank and check that a flat shot hits a character at torso height.
+		APDVehicle* Tank = nullptr;
+		for (TActorIterator<APDVehicle> It(World); It; ++It)
+		{
+			APDVehicle* Candidate = *It;
+			if (IsValid(Candidate) && !Candidate->bDestroyed && Candidate->bTank)
+			{
+				Tank = Candidate;
+				break;
+			}
+		}
+		if (Tank == nullptr)
+		{
+			return Fail(TEXT("tank missing"));
+		}
+		const FVector TankLoc = Tank->GetActorLocation();
+		PlayerChar->SetActorLocation(TankLoc - Tank->GetActorRightVector() * 220.f + FVector(0.f, 0.f, 40.f), false, nullptr, ETeleportType::TeleportPhysics);
+		if (!TryEnterNearest(PlayerChar, PC) || PC->GetPawn() != Tank)
+		{
+			return Fail(TEXT("could not enter the tank"));
+		}
+		Tank->bTestInput = true;
+		Tank->TestThrottle = 0.f;
+		Tank->TestSteer = 0.f;
+		TestTank = Tank;
+		Step = 5;
+		StepTime = 0.f;
+		return true;
+	}
+
+	if (Step == 5)
+	{
+		APDVehicle* Tank = TestTank.Get();
+		if (!IsValid(Tank))
+		{
+			return Fail(TEXT("tank lost"));
+		}
+		StepTime += DeltaSeconds;
+		if (StepTime < 0.2f)
+		{
+			return true;
+		}
+
+		// Face the first open direction around the tank (a wall right in front would block the shot).
+		// The direction must be clear for the flat shot and for the raised shot used to check up/down aim.
+		const FVector TankLoc = Tank->GetActorLocation();
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleTankTest), false, Tank);
+		Params.AddIgnoredActor(PlayerChar);
+		const float YawOffsets[4] = { 0.f, 90.f, -90.f, 180.f };
+		const float RaisedRayDistance = 375.f; // raised dummy ~6 m ahead and 2.5 m up, on the +25 degree aim line
+		FVector ShotForward = FVector::ZeroVector;
+		FVector ShotRayStart = FVector::ZeroVector;
+		FVector ShotRaisedDir = FVector::ZeroVector;
+		for (const float YawOffset : YawOffsets)
+		{
+			const FVector Candidate = FRotator(0.f, Tank->GetActorRotation().Yaw + YawOffset, 0.f).Vector();
+			const FVector RayStart = TankLoc + Candidate * PDVehicleTankRayStartForward + FVector(0.f, 0.f, PDVehicleTankShotHeight);
+			const FVector RaisedDir = FRotator(PDVehicleTankPitchMax, Candidate.Rotation().Yaw, 0.f).Vector();
+			FHitResult BlockHit;
+			if (World->LineTraceSingleByChannel(BlockHit, RayStart, RayStart + Candidate * 700.f, PDChannels::WeaponTrace, Params))
+			{
+				continue;
+			}
+			// Raised shot line: stop 30 cm before the raised target spot, so only walls and bots in front of it count.
+			if (World->LineTraceSingleByChannel(BlockHit, RayStart, RayStart + RaisedDir * (RaisedRayDistance - 30.f), PDChannels::WeaponTrace, Params))
+			{
+				continue;
+			}
+			ShotForward = Candidate;
+			ShotRayStart = RayStart;
+			ShotRaisedDir = RaisedDir;
+			break;
+		}
+		if (ShotForward.IsNearlyZero())
+		{
+			return Fail(TEXT("no clear space around the tank"));
+		}
+		Tank->SetActorRotation(FRotator(0.f, ShotForward.Rotation().Yaw, 0.f));
+
+		// Spawns a dummy, fires one cannon shot at the given pitch and returns its health before and after.
+		auto ShootDummy = [World, Tank](float Pitch, const FVector& TargetLoc, float& OutBefore, float& OutAfter) -> bool
+		{
+			Tank->CannonPitch = Pitch;
+			Tank->UpdateCannonVisual();
+			FActorSpawnParameters SpawnParams;
+			SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			APDCharacter* Target = World->SpawnActor<APDCharacter>(APDCharacter::StaticClass(), FTransform(FRotator::ZeroRotator, TargetLoc), SpawnParams);
+			if (Target == nullptr)
+			{
+				return false;
+			}
+			const UPDHealthComponent* Health = Target->FindComponentByClass<UPDHealthComponent>();
+			OutBefore = Health ? Health->GetHealth() : 0.f;
+			// The self-test fires two shots in one frame; the normal 0.9 s cooldown does not apply here.
+			Tank->LastTankFireTime = -1000.f;
+			Tank->FireTankCannon();
+			OutAfter = Health ? Health->GetHealth() : 0.f;
+			Target->Destroy();
+			return true;
+		};
+
+		// Shot 1: the flat shot (0 degrees) must hit a standing bot dummy 3.3 m in front of the hull.
+		const FVector FlatTargetLoc = TankLoc + ShotForward * 330.f + FVector(0.f, 0.f, 90.f);
+		float FlatBefore = 0.f;
+		float FlatAfter = 0.f;
+		if (!ShootDummy(0.f, FlatTargetLoc, FlatBefore, FlatAfter))
+		{
+			return Fail(TEXT("could not spawn the cannon test target"));
+		}
+		if (FlatAfter >= FlatBefore - 0.01f)
+		{
+			return Fail(TEXT("tank cannon did not hit the target"));
+		}
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test tank cannon hit %.0f -> %.0f health."), FlatBefore, FlatAfter);
+
+		// Shot 2: up/down aim. Max pitch must hit a dummy on the raised aim line, above the flat shot line.
+		const FVector RaisedTargetLoc = ShotRayStart + ShotRaisedDir * RaisedRayDistance;
+		float RaisedBefore = 0.f;
+		float RaisedAfter = 0.f;
+		if (!ShootDummy(PDVehicleTankPitchMax, RaisedTargetLoc, RaisedBefore, RaisedAfter))
+		{
+			return Fail(TEXT("could not spawn the raised cannon test target"));
+		}
+		if (RaisedAfter >= RaisedBefore - 0.01f)
+		{
+			return Fail(TEXT("tank cannon up/down aim did not hit the raised target"));
+		}
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test tank cannon aim hit %.0f -> %.0f health at pitch %.0f."), RaisedBefore, RaisedAfter, PDVehicleTankPitchMax);
+
+		Tank->CannonPitch = 0.f;
+		Tank->UpdateCannonVisual();
+		Tank->bTestInput = false;
+		Tank->ForceExitVehicle(PC);
+		TestTank = nullptr;
+		if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
+		{
+			return Fail(TEXT("tank exit did not restore the character"));
 		}
 		UE_LOG(LogPD, Log, TEXT("PDVehicle: SELFTEST PASS"));
 		Step = 0;

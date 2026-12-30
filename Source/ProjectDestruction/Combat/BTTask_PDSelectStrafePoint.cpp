@@ -35,6 +35,15 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 		}
 	}
 
+	// Match over: no more strafe point search or nav queries.
+	if (const APDBotAIController* PDController = Cast<APDBotAIController>(AIController))
+	{
+		if (PDController->IsMatchEnded())
+		{
+			return EBTNodeResult::Failed;
+		}
+	}
+
 	AActor* Target = Cast<AActor>(Blackboard->GetValueAsObject(APDBotAIController::TargetActorKey));
 	if (!IsValid(Target))
 	{

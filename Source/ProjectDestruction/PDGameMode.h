@@ -209,7 +209,7 @@ public:
 	/** Map URL option ?DevTest=1: runs the developer mode self-test (M32 equipped, damage ignored, ammo held, off restores normal). Test hook. */
 	bool bDevTestEnabled = false;
 
-	/** Map URL option ?BotShowcase=1: spawns a lineup of showcase bots in front of the player and saves two screenshots. Test hook. */
+	/** Map URL option ?BotShowcase=1: spawns a lineup of showcase bots in front of the player, saves two screenshots, then removes the bots again. Test hook. */
 	bool bBotShowcaseEnabled = false;
 
 	/** Bot pawn class (Blueprint subclass of APDCharacter with a mesh and bot tuning). */
@@ -243,12 +243,15 @@ private:
 	/** Parallel to SpawnedBots; never shrinks while the map runs, so captured slot indices stay valid. */
 	TArray<FPDBotSlot> BotSlots;
 
-	/** Bot death callback. OnDeath passes only the killer, so all dead-and-uncounted slots are processed. */
+	/** Bot death callback. OnDeath passes only the killer: a bot killed by another bot does not count as a player kill. */
 	UFUNCTION()
 	void HandleBotDied(AActor* Killer);
 
-	/** Counts dead bots (kill, ammo refill) and schedules one respawn timer per dead slot while the match is Playing. */
-	void ProcessDeadBots();
+	/** Counts dead bots (kill, ammo refill) when bCountForPlayer is true and schedules one respawn timer per dead slot while the match is Playing. */
+	void ProcessDeadBots(bool bCountForPlayer = true);
+
+	/** The player character: the possessed pawn, or the hidden driver while the player drives or flies a vehicle. Null when the player has no character. */
+	APDCharacter* GetPlayerCharacter() const;
 
 	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). */
 	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex);
@@ -274,11 +277,14 @@ private:
 	/** ?DevTest=1 state machine: enable (checks the M32 Grenade Launcher), take 500 damage, fire slot 0 for 1.6 s, disable, take 10 damage. Logs SELFTEST PASS or FAIL. */
 	void UpdateDevTest(float DeltaSeconds);
 
-	/** ?BotShowcase=1: spawns the showcase lineup, saves a lineup screenshot and a close-up screenshot. */
+	/** ?BotShowcase=1: spawns the showcase lineup, saves a lineup screenshot and a close-up screenshot, then removes the bots. */
 	void UpdateBotShowcase(float DeltaSeconds);
 
 	/** Spawns one showcase bot per archetype in front of the player, facing it. No AI controller. Returns the count. */
 	int32 SpawnBotShowcase();
+
+	/** Destroys all showcase bots and clears the list. */
+	void DestroyShowcaseBots();
 
 	/** Finishes the match (Ended), clears bot respawn timers, updates and saves stats, logs the result. */
 	void EndMatch();

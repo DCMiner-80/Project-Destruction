@@ -39,6 +39,14 @@ EBTNodeResult::Type UBTTask_PDStrafeToTarget::ExecuteTask(UBehaviorTreeComponent
 		return EBTNodeResult::Failed;
 	}
 
+	if (PDController != nullptr && PDController->IsMatchEnded())
+	{
+		// Match is over: no more strafing. Stop steering and the nav path, then fail the task.
+		PDController->StopDirectMove();
+		PDController->StopMovement();
+		return EBTNodeResult::Failed;
+	}
+
 	const FName PointKey = BlackboardKey.SelectedKeyName.IsNone()
 		? APDBotAIController::StrafePointKey
 		: BlackboardKey.SelectedKeyName;

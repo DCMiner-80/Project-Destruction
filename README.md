@@ -15,7 +15,7 @@ All gameplay code is in C++ (`Source/ProjectDestruction`); Blueprints are thin w
 - **Throwables**: frag grenade (`G`) and sticky mine (`Q`), with fuse, bounce, stick-on-hit and blast damage.
 - **MOAB air support** (`B`): a bomber crosses the map and drops one bomb that destroys most of the city block, with a 30 s cooldown.
 - **Match loop**: reach the kill target (20 kills by default) before the bots, see your time and stats on the end screen and restart with `R`. Best kills, best time and total kills are saved between sessions.
-- **Vehicles**: drivable car, flyable plane and a tank with a cannon (`F` to enter), with health, engine sound, crash and run-over damage, and an explosion wreck when destroyed. Hit them with bullets, the tank cannon or your own blast.
+- **Vehicles**: drivable car, flyable plane and a tank with a cannon (`F` to enter), with health, engine sound, crash and run-over damage, and an explosion wreck when destroyed. Hit them with bullets, the tank cannon or your own blast. The tank cannon fires along the hull forward with a 0.9 s cooldown and 80 damage. The shot starts at torso height, so a flat shot hits bots on flat ground. While you drive the tank, move the mouse up or down to aim the cannon from -12° to +25°; the barrel follows the aim.
 - **Budgeted destruction**: a blast queues all destructible actors in range and a pump destroys at most 16 per frame, so a MOAB never freezes the game.
 - **Explosion FX**: layered fireballs, smoke, flash light, shockwave ring, camera shake, explosion sound and physical debris chunks (capped at 24 live chunks).
 - **Small props** break after 8 bullet hits. Shell casings bounce off the ground and come from a pooled actor set.
@@ -49,7 +49,7 @@ All gameplay code is in C++ (`Source/ProjectDestruction`); Blueprints are thin w
 | MOAB air support | `B` (30 s cooldown) |
 | Enter / exit a vehicle (car, plane, tank) | `F` near a vehicle |
 | Drive a car or tank | `W`/`S` throttle and brake, `A`/`D` steer |
-| Fire the tank cannon | Left mouse button |
+| Fire the tank cannon | Left mouse button (move the mouse up/down to aim the cannon, -12° to +25°) |
 | Fly a plane | `W`/`S` throttle, `A`/`D` turn, `Space` up, `Ctrl` down (land to exit) |
 
 Console commands (open the console with `~`): `PDSensitivity <0.1..5>` sets mouse sensitivity, `PDInvertY` toggles inverted look.
@@ -75,7 +75,7 @@ Add these to the map URL, separated by `?`, for example
 
 | Option | Effect |
 | --- | --- |
-| `?Bots=N` | Spawn `N` bots at the `Bot` PlayerStarts (0 = no bots). |
+| `?Bots=N` | Spawn `N` bots at the `Bot` PlayerStarts for this session only (0 = no bots). The saved menu value does not change. |
 | `?WeaponsTest=1` | Fire every weapon slot once, 0.55 s per slot. |
 | `?StickyTest=1` | Throw one sticky mine with lead at the first bot 4 s after start. |
 | `?MOAB=sec` | Request a MOAB on the player `sec` seconds after start (waits while the player is dead). |
@@ -83,16 +83,16 @@ Add these to the map URL, separated by `?`, for example
 | `?Kills=N` | Kill target for this run (1 to 999, default 20). |
 | `?Difficulty=0/1/2` | Bot difficulty for this run: 0 Easy, 1 Normal, 2 Hard. |
 | `?KillTest=1` | Kill one bot for the player 2 s after start (ends a `?Kills=1` match). |
-| `?VehicleTest=1` | Run the scripted car and plane self-test (logs `PDVehicle: SELFTEST PASS` or `FAIL: reason`). Run it without other player hooks. |
+| `?VehicleTest=1` | Run the scripted car, plane and tank cannon self-test (flat shot at a standing dummy and a raised shot with up/down aim; logs `PDVehicle: SELFTEST PASS` or `FAIL: reason`). Run it without other player hooks. |
 | `?DevMode=1` | Turn developer mode on for this run only (not saved to the settings file). |
 | `?DevTest=1` | Run the developer mode self-test 2 s after start: enable (check that the M32 Grenade Launcher is equipped), take 500 damage, fire slot 0, check ammo, disable, take 10 damage (logs `PDDev: SELFTEST PASS` or `PDDev: SELFTEST FAIL: <detail>`). Run it without other player hooks. |
-| `?BotShowcase=1` | Spawn a lineup of 4 showcase bots in front of the player and save two screenshots: `Saved/Screenshots/PDBotShowcase.png` (lineup) and `PDBotShowcaseClose.png` (close-up of the skull). Use with `?Bots=0`. |
+| `?BotShowcase=1` | Spawn a lineup of 4 showcase bots in front of the player and save two screenshots: `Saved/Screenshots/PDBotShowcase.png` (lineup) and `PDBotShowcaseClose.png` (close-up of the skull), then removes the showcase bots. Use with `?Bots=0`. |
 
 ## Tools
 
 | File | Purpose |
 | --- | --- |
-| `Tools/pd_smoke_test.sh` | Automated smoke test: runs a main session (bots, weapons test, sticky test, MOAB), a short match run, a vehicle self-test run and a developer mode self-test run, then checks the logs (33 checks, `RESULT: PASS/FAIL`). Usage: `bash Tools/pd_smoke_test.sh 45`. |
+| `Tools/pd_smoke_test.sh` | Automated smoke test: runs a main session (bots, weapons test, sticky test, MOAB), a short match run, a vehicle self-test run and a developer mode self-test run, then checks the logs (35 checks, `RESULT: PASS/FAIL`). Usage: `bash Tools/pd_smoke_test.sh 45`. |
 | `Tools/pd_battlemap.py` | Builds `PD_BattleMap` with the Unreal Python commandlet. |
 | `Tools/pd_textures.py`, `pd_textures_import.py`, `Tools/tex_src/` | Generates and imports the material textures. |
 | `Tools/pd_fx_textures.py`, `pd_fx_import.py`, `Tools/fx_src/` | Generates and imports FX textures. |

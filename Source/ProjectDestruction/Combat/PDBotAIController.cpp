@@ -246,6 +246,20 @@ void APDBotAIController::Tick(float DeltaSeconds)
 		return;
 	}
 
+	// Match over: bots hold fire (fire tasks) and stop moving at once (strafe path, direct steer, flee).
+	if (IsMatchEnded())
+	{
+		StopDirectMove();
+		if (UPathFollowingComponent* PathFollowing = GetPathFollowingComponent())
+		{
+			if (PathFollowing->GetStatus() != EPathFollowingStatus::Idle)
+			{
+				StopMovement();
+			}
+		}
+		return;
+	}
+
 	// React to threats (short-fuse throwables, incoming MOAB bombers) before any other movement logic.
 	UpdateThreatReaction(ControlledPawn, DeltaSeconds);
 
@@ -259,7 +273,7 @@ void APDBotAIController::Tick(float DeltaSeconds)
 		const float SeekNow = SeekWorld ? SeekWorld->GetTimeSeconds() : 0.f;
 		// Do not overwrite a fresh flee / dodge order (throwable, incoming MOAB, damage dodge) with a seek move.
 		const bool bFleeing = (SeekNow - LastFleeTime) < 1.0f;
-		if (!bFleeing && !IsMatchEnded() && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
+		if (!bFleeing && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
 		{
 			SeekRetryTime = 1.5f;
 			if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0))

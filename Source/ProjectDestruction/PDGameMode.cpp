@@ -104,12 +104,12 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 		bDeveloperMode = bLoadedDeveloperMode;
 	}
 
-	// Optional map URL option: ?Bots=N overrides TestBotCount for this session (0 = no bots).
+	// Optional map URL option: ?Bots=N overrides TestBotCount for this session only (0 = no bots).
+	// The saved menu value (RequestedBotCount, "Bots (next match)") stays unchanged.
 	const FString BotsOption = UGameplayStatics::ParseOption(Options, TEXT("Bots"));
 	if (!BotsOption.IsEmpty())
 	{
 		TestBotCount = FMath::Clamp(FCString::Atoi(*BotsOption), 0, 16);
-		RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: Bots option '%s' -> TestBotCount=%d."), *BotsOption, TestBotCount);
 	}
 
@@ -747,10 +747,30 @@ APDCharacter* APDGameMode::SpawnBotAtTransform(const FTransform& SpawnTransform,
 
 void APDGameMode::HandleBotDied(AActor* Killer)
 {
-	ProcessDeadBots();
+	// Only deaths that the player caused count. A bot bullet names the bot pawn as the killer (not player
+	// controlled), so it gives no player kill. Projectiles, vehicles, throwables and the MOAB are not bot pawns.
+	const APDCharacter* KillerChar = Cast<APDCharacter>(Killer);
+	const bool bCountForPlayer = KillerChar == nullptr || KillerChar->IsPlayerControlled();
+	ProcessDeadBots(bCountForPlayer);
 }
 
-void APDGameMode::ProcessDeadBots()
+APDCharacter* APDGameMode::GetPlayerCharacter() const
+{
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+	// While driving or flying the pawn is the vehicle: the player character is the hidden driver.
+	if (PlayerChar == nullptr && PC != nullptr)
+	{
+		if (const APDVehicle* Vehicle = Cast<APDVehicle>(PC->GetPawn()))
+		{
+			PlayerChar = Vehicle->GetDriverCharacter();
+		}
+	}
+	return PlayerChar;
+}
+
+void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 {
 	UWorld* World = GetWorld();
 	if (World == nullptr)
@@ -778,24 +798,26 @@ void APDGameMode::ProcessDeadBots()
 			// Kills that land after the end screen (a second dead bot, a late MOAB or sticky mine) do not change the result.
 			continue;
 		}
-		++PlayerKills;
-		UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
 
-		// Kill reward: full reserve ammo back.
-		APlayerController* PC = World->GetFirstPlayerController();
-		APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
-		if (PlayerChar != nullptr)
+		if (bCountForPlayer)
 		{
-			if (UPDWeaponComponent* Weapon = PlayerChar->GetWeaponComponent())
+			++PlayerKills;
+			UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
+
+			// Kill reward: full reserve ammo back (also to the hidden driver while the player is in a vehicle).
+			if (APDCharacter* PlayerChar = GetPlayerCharacter())
 			{
-				Weapon->RefillAllAmmo();
+				if (UPDWeaponComponent* Weapon = PlayerChar->GetWeaponComponent())
+				{
+					Weapon->RefillAllAmmo();
+				}
 			}
-		}
 
-		// Match loop: the killing blow that reaches the target ends the match (no more respawns).
-		if (MatchPhase == EPDMatchPhase::Playing && PlayerKills >= MatchKillTarget)
-		{
-			EndMatch();
+			// Match loop: the killing blow that reaches the target ends the match (no more respawns).
+			if (PlayerKills >= MatchKillTarget)
+			{
+				EndMatch();
+			}
 		}
 
 		// Respawn wave: same transform, same archetype, after BotRespawnDelay seconds (only while Playing).
@@ -936,17 +958,8 @@ void APDGameMode::ApplyDeveloperModeSetting(bool bNewEnabled, bool bSave)
 
 void APDGameMode::ApplyDeveloperModeToPlayer()
 {
-	UWorld* World = GetWorld();
-	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
-	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
-	// While driving or flying the pawn is the vehicle: apply to the hidden driver character instead.
-	if (PlayerChar == nullptr && PC != nullptr)
-	{
-		if (const APDVehicle* Vehicle = Cast<APDVehicle>(PC->GetPawn()))
-		{
-			PlayerChar = Vehicle->GetDriverCharacter();
-		}
-	}
+	// The possessed pawn, or the hidden driver character while the player drives or flies a vehicle.
+	APDCharacter* PlayerChar = GetPlayerCharacter();
 	UPDHealthComponent* Health = PlayerChar ? PlayerChar->GetHealthComponent() : nullptr;
 	UPDWeaponComponent* Weapon = PlayerChar ? PlayerChar->GetWeaponComponent() : nullptr;
 	UPDEquipmentComponent* Equipment = PlayerChar ? PlayerChar->GetEquipmentComponent() : nullptr;
@@ -1116,17 +1129,7 @@ int32 APDGameMode::SpawnBotShowcase()
 		{ 420.f, 0.f, 3 },
 	};
 
-	for (TWeakObjectPtr<APDCharacter>& Old : ShowcaseBots)
-	{
-		if (APDCharacter* OldBot = Old.Get())
-		{
-			if (IsValid(OldBot))
-			{
-				OldBot->Destroy();
-			}
-		}
-	}
-	ShowcaseBots.Reset();
+	DestroyShowcaseBots();
 
 	FActorSpawnParameters SpawnParams;
 	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -1149,9 +1152,24 @@ int32 APDGameMode::SpawnBotShowcase()
 	return ShowcaseBots.Num();
 }
 
+void APDGameMode::DestroyShowcaseBots()
+{
+	for (TWeakObjectPtr<APDCharacter>& Old : ShowcaseBots)
+	{
+		if (APDCharacter* OldBot = Old.Get())
+		{
+			if (IsValid(OldBot))
+			{
+				OldBot->Destroy();
+			}
+		}
+	}
+	ShowcaseBots.Reset();
+}
+
 void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 {
-	if (!bBotShowcaseEnabled || BotShowcasePhase >= 5)
+	if (!bBotShowcaseEnabled || BotShowcasePhase >= 6)
 	{
 		return;
 	}
@@ -1241,7 +1259,18 @@ void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 			FScreenshotRequest::RequestScreenshot(ShotPath, false, false);
 			UE_LOG(LogPD, Log, TEXT("PDBotShowcase: screenshot requested %s"), *ShotPath);
 		}
+		BotShowcaseTime = 0.f;
 		BotShowcasePhase = 5;
+		break;
+	case 5:
+		// Wait until the close-up screenshot is written, then remove the showcase bots so they do not stay in the arena.
+		if (BotShowcaseTime < 0.6f)
+		{
+			break;
+		}
+		DestroyShowcaseBots();
+		BotShowcasePhase = 6;
+		UE_LOG(LogPD, Log, TEXT("PDBotShowcase: showcase bots removed."));
 		break;
 	default:
 		break;

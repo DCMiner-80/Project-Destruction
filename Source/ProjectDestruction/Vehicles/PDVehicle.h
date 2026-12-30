@@ -6,6 +6,7 @@
 
 class APDCharacter;
 class UAudioComponent;
+class UInputAction;
 class UCameraComponent;
 class UMaterialInstanceDynamic;
 class USceneComponent;
@@ -17,7 +18,10 @@ class UStaticMeshComponent;
  * flying vehicle is more than 300 cm above the ground.
  * Ground vehicle (car, tank): W/S throttle and brake/reverse, A/D steer, follows the ground with a
  * downward trace. Plane: W/S throttle, A/D yaw, Space climb, LeftControl descend, gentle bank.
- * Tank: LeftMouseButton fires the cannon (0.9 s cooldown, 80 damage, small blast FX).
+ * Tank: LeftMouseButton fires the cannon along the hull forward. The shot starts at torso height,
+ * so a flat shot hits bots on flat ground. Mouse up/down aims the cannon from -12 to +25 degrees
+ * (the barrel pitches with it; sensitivity and invert-Y follow the player settings).
+ * The cannon has a 0.9 s cooldown and does 80 damage with small blast FX.
  * Input is polled directly from the player controller (no Enhanced Input assets needed).
  *
  * Health: car 200, plane 150, tank 400. Bullets damage the vehicle through TakeDamage.
@@ -57,7 +61,7 @@ public:
 
 	virtual void UnPossessed() override;
 
-	/** ?VehicleTest=1 scripted self-test: enter, drive, exit, fly, high-exit refused, land, exit. Returns true while running. */
+	/** ?VehicleTest=1 scripted self-test: enter, drive, exit, fly, high-exit refused, land, exit, enter the tank and hit a target with the cannon (flat shot at torso height and a raised shot with up/down aim). Returns true while running. */
 	static bool TickSelfTest(APDCharacter* Character, APlayerController* PC, float DeltaSeconds);
 
 	/** Distance (cm) in which F enters a vehicle. */
@@ -100,6 +104,8 @@ private:
 	void HandleCrash(float Damage, AActor* HitActor);
 	void DamageBot(APDCharacter* Bot, float Damage, const FVector& HitPoint);
 	void FireTankCannon();
+	/** Moves and pitches the barrel mesh to match CannonPitch. */
+	void UpdateCannonVisual();
 	void DestroyVehicle();
 
 	UPROPERTY()
@@ -132,6 +138,10 @@ private:
 	UPROPERTY()
 	TObjectPtr<UAudioComponent> EngineAudio;
 
+	/** IA_Look Enhanced Input action: its Y value aims the tank cannon (same value the character uses on foot). */
+	UPROPERTY()
+	TObjectPtr<UInputAction> LookAction;
+
 	UPROPERTY()
 	TArray<TObjectPtr<UMaterialInstanceDynamic>> MIDs;
 
@@ -143,6 +153,8 @@ private:
 	float CurrentSteer = 0.f;
 	float CurrentPitch = 0.f;
 	float CurrentRoll = 0.f;
+	/** Tank cannon pitch in degrees (positive = up), set by mouse Y while driving the tank. */
+	float CannonPitch = 0.f;
 	float GroundZ = 0.f;
 	bool bHasGroundZ = false;
 	/** World time of the last F-enter; blocks an instant exit in the same frame. */
