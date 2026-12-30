@@ -8,6 +8,7 @@
 class UBehaviorTree;
 class UAISenseConfig_Sight;
 class UBTTask_PDFireAtTarget;
+class UBTTask_Wait;
 class UPDHealthComponent;
 
 /**
@@ -54,6 +55,17 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "PD|AI")
 	void ConfigureArchetype(int32 InArchetypeIndex);
+
+	/**
+	 * Re-applies the current difficulty multipliers (APDGameMode::GetDifficulty) to the runtime fire and pause
+	 * tasks from the stored Normal values. Called at archetype apply and at the start of every burst, so a
+	 * difficulty change in the pause menu takes effect without a respawn. Easy: reaction x1.4, spread x1.35,
+	 * damage x0.70, pause x1.2. Hard: reaction x0.70, spread x0.75, damage x1.25, pause x0.85.
+	 */
+	void RefreshDifficulty();
+
+	/** True when the GameMode reports the match has ended; bots must hold fire. */
+	bool IsMatchEnded() const;
 
 	/** Random cone half-angle in degrees added to every bot shot (Sniper 0.6, Rifle 2.8, SMG 3.6, LMG 3.2). */
 	UFUNCTION(BlueprintPure, Category = "PD|AI")
@@ -144,8 +156,24 @@ private:
 	/** Writes ArchetypeWalkSpeed to the possessed character's movement component (when present). */
 	void ApplyArchetypeMovement();
 
-	/** Copies the stored archetype profile into FireTask and FallbackFireTask (when present). Returns the number of tasks updated. */
+	/** Refreshes difficulty and copies the stored archetype profile into FireTask and FallbackFireTask (when present). Returns the number of tasks updated. */
 	int32 ApplyArchetypeToTasks();
+
+	/** Difficulty value from the GameMode (0 Easy, 1 Normal, 2 Hard; 1 when no GameMode). */
+	int32 GetDifficultyValue() const;
+
+	/** Writes the difficulty multipliers for reaction, spread, damage and pause (1.0 = Normal). */
+	void ReadDifficultyScale(float& OutReaction, float& OutSpread, float& OutDamage, float& OutPause) const;
+
+	/** Current spread multiplier, refreshed by RefreshDifficulty (read by GetBotAimSpreadDegrees). */
+	float DifficultySpreadMultiplier = 1.f;
+
+	/** Runtime pause wait tasks of the transient tree (null when a real BT asset has nodes). */
+	UPROPERTY(Transient)
+	TObjectPtr<UBTTask_Wait> PauseTask;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UBTTask_Wait> FallbackPauseTask;
 
 	/** Runtime fire tasks created by BuildRuntimeBehaviorTree (null when a real BT asset has nodes). */
 	UPROPERTY(Transient)

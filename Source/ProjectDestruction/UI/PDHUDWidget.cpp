@@ -8,6 +8,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Movement/PDCharacter.h"
 #include "PDGameMode.h"
+#include "PDPlayerController.h"
 #include "ProjectDestruction.h"
 #include "Rendering/DrawElements.h"
 #include "Rendering/SlateRenderer.h"
@@ -23,6 +24,15 @@ namespace
 	/** Seconds between HUD repaints for the kill counter and MOAB cooldown readout. */
 	constexpr float HUDRefreshInterval = 0.25f;
 
+	/** Seconds a directional damage arc stays on screen (fades out). */
+	constexpr float DamageArcDuration = 1.2f;
+
+	/** Repaint interval while at least one damage arc is fading. */
+	constexpr float DamageArcFastInterval = 0.05f;
+
+	/** Maximum number of damage arcs kept at once. */
+	constexpr int32 MaxDamageArcs = 4;
+
 	const FLinearColor HUDColorWhite(1.f, 1.f, 1.f, 0.95f);
 	const FLinearColor HUDColorDim(0.82f, 0.82f, 0.82f, 0.95f);
 	const FLinearColor HUDColorShadow(0.f, 0.f, 0.f, 0.7f);
@@ -34,6 +44,7 @@ namespace
 	const FLinearColor HUDColorReload(0.98f, 0.82f, 0.25f, 0.95f);
 	const FLinearColor HUDColorDead(0.95f, 0.25f, 0.2f, 0.95f);
 	const FLinearColor HUDColorHeadshot(1.f, 0.85f, 0.2f, 0.95f);
+	const FLinearColor HUDColorDev(1.f, 0.80f, 0.25f, 0.98f);
 }
 
 void UPDHUDWidget::BindToCharacter(APDCharacter* InCharacter)
@@ -66,8 +77,11 @@ void UPDHUDWidget::UnbindFromCharacter()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(HitMarkerTimerHandle);
+		World->GetTimerManager().ClearTimer(DamageArcTimerHandle);
 	}
 
+	DamageArcs.Reset();
+	bHasRefreshSignature = false;
 	UnbindDelegates();
 	BoundWeapon.Reset();
 	BoundHealth.Reset();
@@ -102,9 +116,68 @@ void UPDHUDWidget::NativeDestruct()
 	Super::NativeDestruct();
 }
 
+void UPDHUDWidget::RequestRepaint()
+{
+	// Cheap paint-only invalidate. The next timer tick re-checks the signature.
+	bHasRefreshSignature = false;
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
 void UPDHUDWidget::RefreshTimedHUD()
 {
-	// Cheap layout-independent invalidate: repaint only, so the 4 Hz timer does not relayout the tree.
+	UWorld* World = GetWorld();
+	const double Now = World ? World->GetTimeSeconds() : 0.0;
+	if (DamageArcs.Num() > 0)
+	{
+		DamageArcs.RemoveAll([Now](const FPDDamageArc& Arc) { return Now - Arc.TriggerTime > DamageArcDuration; });
+	}
+
+	const APDGameMode* GameMode = nullptr;
+	const APDPlayerController* PDController = nullptr;
+	if (World)
+	{
+		GameMode = Cast<APDGameMode>(World->GetAuthGameMode());
+		PDController = Cast<APDPlayerController>(GetOwningPlayer());
+	}
+
+	// Repaint only when a periodically refreshed value actually changed: about once per second for
+	// the match clock while playing, and zero repaints while paused or after the match ends.
+	const int32 MOABSeconds = GameMode ? FMath::CeilToInt(FMath::Max(0.f, GameMode->GetMOABCooldownRemaining())) : 0;
+	const int32 ElapsedSeconds = GameMode ? FMath::FloorToInt(FMath::Max(0.f, GameMode->GetMatchElapsedSeconds())) : 0;
+	const int32 PhaseIndex = GameMode ? static_cast<int32>(GameMode->GetMatchPhase()) : 0;
+	const int32 Kills = GameMode ? GameMode->GetPlayerKills() : 0;
+	const int32 Target = GameMode ? GameMode->GetMatchKillTarget() : 0;
+	const bool bFlashActive = World != nullptr && !HUDWeaponFlashText.IsEmpty() && Now < HUDWeaponFlashUntil;
+	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
+		Kills, ElapsedSeconds, MOABSeconds, PhaseIndex, Target,
+		PDController && PDController->IsPauseMenuOpen() ? 1 : 0,
+		PDController ? PDController->GetPauseMenuItem() : 0,
+		bFlashActive ? 1 : 0,
+		bHUDDead ? 1 : 0,
+		DamageArcs.Num(),
+		GameMode && GameMode->IsDeveloperMode() ? 1 : 0);
+
+	if (!bHasRefreshSignature || Signature != LastRefreshSignature)
+	{
+		bHasRefreshSignature = true;
+		LastRefreshSignature = Signature;
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+}
+
+void UPDHUDWidget::UpdateDamageArcs()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	DamageArcs.RemoveAll([Now](const FPDDamageArc& Arc) { return Now - Arc.TriggerTime > DamageArcDuration; });
+	if (DamageArcs.Num() == 0)
+	{
+		World->GetTimerManager().ClearTimer(DamageArcTimerHandle);
+	}
 	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
@@ -126,8 +199,15 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			LocalSize.X, LocalSize.Y, HUDHealth, HUDMaxHealth, HUDAmmo, HUDReserveAmmo);
 	}
 
+	const UWorld* HUDWorld = GetWorld();
+	const APDGameMode* GameMode = Cast<APDGameMode>(HUDWorld ? HUDWorld->GetAuthGameMode() : nullptr);
+	const APDPlayerController* PDController = Cast<APDPlayerController>(GetOwningPlayer());
+	const double NowSeconds = HUDWorld ? HUDWorld->GetTimeSeconds() : 0.0;
+	const bool bDevMode = GameMode != nullptr && GameMode->IsDeveloperMode();
+
 	static const FSlateColorBrush WhiteBrush(FLinearColor::White);
 	const float UIScale = FMath::Clamp(static_cast<float>(LocalSize.Y) / 1080.f, 0.6f, 2.5f);
+	int32 PaintLayerOffset = 0;
 
 	auto MakeRect = [&AllottedGeometry](float X, float Y, float W, float H)
 	{
@@ -136,7 +216,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 
 	auto DrawBox = [&](float X, float Y, float W, float H, const FLinearColor& Color)
 	{
-		FSlateDrawElement::MakeBox(OutDrawElements, ContentLayer + 1, MakeRect(X, Y, W, H), &WhiteBrush, ESlateDrawEffect::None, Color);
+		FSlateDrawElement::MakeBox(OutDrawElements, ContentLayer + 1 + PaintLayerOffset, MakeRect(X, Y, W, H), &WhiteBrush, ESlateDrawEffect::None, Color);
 	};
 
 	auto MeasureText = [](const FString& Text, const FSlateFontInfo& Font)
@@ -147,7 +227,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 
 	auto DrawText = [&](const FString& Text, float X, float Y, const FSlateFontInfo& Font, const FLinearColor& Color)
 	{
-		FSlateDrawElement::MakeText(OutDrawElements, ContentLayer + 2, MakeRect(X, Y, 1.f, 1.f), Text, Font, ESlateDrawEffect::None, Color);
+		FSlateDrawElement::MakeText(OutDrawElements, ContentLayer + 2 + PaintLayerOffset, MakeRect(X, Y, 1.f, 1.f), Text, Font, ESlateDrawEffect::None, Color);
 	};
 
 	auto DrawTextShadowed = [&](const FString& Text, float X, float Y, const FSlateFontInfo& Font, const FLinearColor& Color)
@@ -162,7 +242,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		TArray<FVector2f> Points;
 		Points.Add(A);
 		Points.Add(B);
-		FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2, AllottedGeometry.ToPaintGeometry(), MoveTemp(Points), ESlateDrawEffect::None, Color, true, Thickness);
+		FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2 + PaintLayerOffset, AllottedGeometry.ToPaintGeometry(), MoveTemp(Points), ESlateDrawEffect::None, Color, true, Thickness);
 	};
 
 	const FVector2f Center(LocalSize.X * 0.5f, LocalSize.Y * 0.5f);
@@ -232,6 +312,39 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		}
 	}
 
+	// ---- Directional damage arcs: red curved marks around the crosshair pointing at each attacker ----
+	for (const FPDDamageArc& Arc : DamageArcs)
+	{
+		const float ArcAge = static_cast<float>(NowSeconds - Arc.TriggerTime);
+		if (ArcAge < 0.f || ArcAge > DamageArcDuration)
+		{
+			continue;
+		}
+		const float ArcAlpha = FMath::Clamp(1.f - ArcAge / DamageArcDuration, 0.f, 1.f);
+		const float ArcRadius = 112.f * UIScale;
+		const float ArcHalfDegrees = 13.f;
+		const int32 ArcSegments = 6;
+		TArray<FVector2f> ArcPoints;
+		ArcPoints.Reserve(ArcSegments + 1);
+		for (int32 ArcIndex = 0; ArcIndex <= ArcSegments; ++ArcIndex)
+		{
+			const float AngleDeg = Arc.RelativeYaw - ArcHalfDegrees + (2.f * ArcHalfDegrees * ArcIndex) / ArcSegments;
+			const float AngleRad = FMath::DegreesToRadians(AngleDeg);
+			ArcPoints.Add(FVector2f(Center.X + FMath::Sin(AngleRad) * ArcRadius, Center.Y - FMath::Cos(AngleRad) * ArcRadius));
+		}
+		FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2, AllottedGeometry.ToPaintGeometry(), ArcPoints, ESlateDrawEffect::None, FLinearColor(0.f, 0.f, 0.f, 0.65f * ArcAlpha), true, FMath::Max(8.f * UIScale, 4.f));
+		FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 3, AllottedGeometry.ToPaintGeometry(), ArcPoints, ESlateDrawEffect::None, FLinearColor(0.96f, 0.16f, 0.12f, 0.92f * ArcAlpha), true, FMath::Max(4.5f * UIScale, 2.f));
+	}
+
+	// ---- Developer mode badge (top-left) ----
+	if (bDevMode)
+	{
+		const FString DevText(TEXT("DEV MODE: UNLIMITED AMMO + NO DEATH"));
+		const FVector2f DevSize = MeasureText(DevText, SmallFont);
+		DrawBox(MarginX - 8.f * UIScale, 30.f * UIScale, DevSize.X + 16.f * UIScale, DevSize.Y + 10.f * UIScale, HUDColorBacking);
+		DrawTextShadowed(DevText, MarginX, 36.f * UIScale, SmallFont, HUDColorDev);
+	}
+
 	// ---- Health bar and value (bottom-left) ----
 	{
 		const float BarW = 280.f * UIScale;
@@ -255,7 +368,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 	// ---- Ammo counter (bottom-right) ----
 	{
 		const FString AmmoText = FString::Printf(TEXT("%d"), HUDAmmo);
-		const FString ReserveText = FString::Printf(TEXT("/ %d"), HUDReserveAmmo);
+		const FString ReserveText = bDevMode ? FString(TEXT("/ INF")) : FString::Printf(TEXT("/ %d"), HUDReserveAmmo);
 		const FVector2f AmmoSize = MeasureText(AmmoText, BigFont);
 		const FVector2f ReserveSize = MeasureText(ReserveText, SmallFont);
 		const float RightX = LocalSize.X - MarginX;
@@ -268,17 +381,12 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		DrawTextShadowed(ReserveText, ReserveX, AmmoY + AmmoSize.Y - ReserveSize.Y, SmallFont, HUDColorDim);
 	}
 
-	// ---- Kill counter and MOAB cooldown state (read from the game mode, refreshed by the 0.25 s timer) ----
-	int32 PlayerKills = 0;
-	float MOABCooldownRemaining = 0.f;
-	if (const UWorld* World = GetWorld())
-	{
-		if (const APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
-		{
-			PlayerKills = GameMode->GetPlayerKills();
-			MOABCooldownRemaining = GameMode->GetMOABCooldownRemaining();
-		}
-	}
+	// ---- Match values (kills, timer, MOAB cooldown) read from the game mode ----
+	const int32 PlayerKills = GameMode ? GameMode->GetPlayerKills() : 0;
+	const float MOABCooldownRemaining = GameMode ? GameMode->GetMOABCooldownRemaining() : 0.f;
+	const int32 KillTarget = GameMode ? GameMode->GetMatchKillTarget() : 0;
+	const EPDMatchPhase MatchPhase = GameMode ? GameMode->GetMatchPhase() : EPDMatchPhase::Playing;
+	const float MatchElapsed = GameMode ? GameMode->GetMatchElapsedSeconds() : 0.f;
 
 	// ---- Weapon name and slot (above the ammo counter) ----
 	{
@@ -287,8 +395,11 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		const float RightX = LocalSize.X - MarginX;
 		DrawTextShadowed(NameText, RightX - NameSize.X, LocalSize.Y - 104.f * UIScale, SmallFont, HUDColorDim);
 
-		// Kill counter sits right above the weapon name, right-aligned.
-		const FString KillsText = FString::Printf(TEXT("KILLS  %d"), PlayerKills);
+		// Match status sits right above the weapon name, right-aligned: kills toward the target and elapsed time.
+		const int32 MatchSeconds = FMath::Max(0, FMath::FloorToInt(MatchElapsed));
+		const FString KillsText = KillTarget > 0
+			? FString::Printf(TEXT("KILLS  %d / %d    TIME  %d:%02d"), PlayerKills, KillTarget, MatchSeconds / 60, MatchSeconds % 60)
+			: FString::Printf(TEXT("KILLS  %d    TIME  %d:%02d"), PlayerKills, MatchSeconds / 60, MatchSeconds % 60);
 		const FVector2f KillsSize = MeasureText(KillsText, SmallFont);
 		DrawTextShadowed(KillsText, RightX - KillsSize.X, LocalSize.Y - 132.f * UIScale, SmallFont, PlayerKills > 0 ? HUDColorWhite : HUDColorDim);
 
@@ -310,7 +421,10 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			? FString::Printf(TEXT("B MOAB %ds"), FMath::CeilToInt(MOABCooldownRemaining))
 			: FString(TEXT("B MOAB READY"));
 		const FLinearColor MOABColor = MOABCooldownRemaining > 0.f ? HUDColorDim : HUDColorReload;
-		const FString EquipText = FString::Printf(TEXT("G FRAG x%d   Q STICKY x%d   %s   WHEEL / 1-0: SWITCH GUN"), HUDLethalCharges, HUDTacticalCharges, *MOABText);
+		const FString ChargesText = bDevMode
+			? FString(TEXT("G FRAG xINF   Q STICKY xINF"))
+			: FString::Printf(TEXT("G FRAG x%d   Q STICKY x%d"), HUDLethalCharges, HUDTacticalCharges);
+		const FString EquipText = FString::Printf(TEXT("%s   %s   WHEEL / 1-0: SWITCH GUN"), *ChargesText, *MOABText);
 		DrawTextShadowed(EquipText, BarX, BarY - 52.f * UIScale, SmallFont, MOABColor);
 	}
 
@@ -329,7 +443,86 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		DrawTextShadowed(RespawnText, Center.X - RespawnSize.X * 0.5f, DeathY + DeathSize.Y + 8.f * UIScale, SmallFont, HUDColorWhite);
 	}
 
-	return ContentLayer + 2;
+	// ---- Match end overlay ----
+	if (GameMode != nullptr && MatchPhase == EPDMatchPhase::Ended)
+	{
+		PaintLayerOffset = 4;
+		DrawBox(0.f, 0.f, LocalSize.X, LocalSize.Y, FLinearColor(0.f, 0.f, 0.f, 0.64f));
+
+		const FSlateFontInfo EndTitleFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(48.f * UIScale));
+		const FSlateFontInfo EndRowFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(22.f * UIScale));
+		const FLinearColor EndGold(1.f, 0.84f, 0.25f, 0.98f);
+
+		auto DrawEndCentered = [&](const FString& Text, float Y, const FSlateFontInfo& Font, const FLinearColor& Color)
+		{
+			const FVector2f Size = MeasureText(Text, Font);
+			DrawTextShadowed(Text, Center.X - Size.X * 0.5f, Y, Font, Color);
+		};
+
+		float EndY = LocalSize.Y * 0.22f;
+		DrawEndCentered(TEXT("MATCH COMPLETE"), EndY, EndTitleFont, EndGold);
+		EndY += MeasureText(TEXT("MATCH COMPLETE"), EndTitleFont).Y + 24.f * UIScale;
+
+		const int32 LastTime = FMath::Max(0, FMath::FloorToInt(GameMode->GetLastMatchTimeSeconds()));
+		DrawEndCentered(KillTarget > 0
+			? FString::Printf(TEXT("Kills  %d / %d"), PlayerKills, KillTarget)
+			: FString::Printf(TEXT("Kills  %d"), PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		EndY += 38.f * UIScale;
+		DrawEndCentered(FString::Printf(TEXT("Time  %d:%02d"), LastTime / 60, LastTime % 60), EndY, EndRowFont, HUDColorWhite);
+		EndY += 38.f * UIScale;
+		if (GameMode->WasNewBest())
+		{
+			DrawEndCentered(TEXT("NEW BEST!"), EndY, EndRowFont, EndGold);
+			EndY += 38.f * UIScale;
+		}
+		DrawEndCentered(FString::Printf(TEXT("Best kills  %d"), GameMode->GetBestKills()), EndY, EndRowFont, HUDColorDim);
+		EndY += 38.f * UIScale;
+		const float BestTime = GameMode->GetBestTimeSeconds();
+		if (BestTime > 0.f)
+		{
+			const int32 BestSeconds = FMath::Max(0, FMath::FloorToInt(BestTime));
+			DrawEndCentered(FString::Printf(TEXT("Best time  %d:%02d"), BestSeconds / 60, BestSeconds % 60), EndY, EndRowFont, HUDColorDim);
+			EndY += 38.f * UIScale;
+		}
+		DrawEndCentered(FString::Printf(TEXT("Total kills  %d"), GameMode->GetTotalKills()), EndY, EndRowFont, HUDColorDim);
+		EndY += 54.f * UIScale;
+		DrawEndCentered(TEXT("Press R to restart"), EndY, SmallFont, HUDColorReload);
+	}
+
+	// ---- Pause / settings menu overlay (drawn above the end screen when both are open) ----
+	if (PDController != nullptr && PDController->IsPauseMenuOpen())
+	{
+		PaintLayerOffset = 7;
+		DrawBox(0.f, 0.f, LocalSize.X, LocalSize.Y, FLinearColor(0.f, 0.f, 0.f, 0.72f));
+
+		const FSlateFontInfo MenuTitleFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(46.f * UIScale));
+		const FSlateFontInfo MenuRowFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(22.f * UIScale));
+		const FLinearColor MenuSelected(1.f, 0.84f, 0.25f, 0.98f);
+
+		auto DrawMenuCentered = [&](const FString& Text, float Y, const FSlateFontInfo& Font, const FLinearColor& Color)
+		{
+			const FVector2f Size = MeasureText(Text, Font);
+			DrawTextShadowed(Text, Center.X - Size.X * 0.5f, Y, Font, Color);
+		};
+
+		float MenuY = LocalSize.Y * 0.17f;
+		DrawMenuCentered(TEXT("PAUSED"), MenuY, MenuTitleFont, HUDColorWhite);
+		MenuY += MeasureText(TEXT("PAUSED"), MenuTitleFont).Y + 26.f * UIScale;
+
+		const TArray<FString>& MenuLines = PDController->GetPauseMenuLines();
+		const int32 SelectedRow = PDController->GetPauseMenuItem();
+		for (int32 Row = 0; Row < MenuLines.Num(); ++Row)
+		{
+			const bool bSelected = Row == SelectedRow;
+			const FString RowText = bSelected ? FString::Printf(TEXT(">  %s  <"), *MenuLines[Row]) : MenuLines[Row];
+			DrawMenuCentered(RowText, MenuY, MenuRowFont, bSelected ? MenuSelected : HUDColorWhite);
+			MenuY += 40.f * UIScale;
+		}
+
+		DrawMenuCentered(TEXT("Up/Down select    Left/Right change    Enter confirm    Esc resume"), LocalSize.Y - 64.f * UIScale, SmallFont, HUDColorDim);
+	}
+
+	return ContentLayer + 9;
 }
 
 // ------------------------------------------------------------------ Delegate bindings
@@ -388,6 +581,8 @@ void UPDHUDWidget::PushInitialState()
 {
 	bHUDHitMarker = false;
 	bHUDDead = false;
+	DamageArcs.Reset();
+	bHasRefreshSignature = false;
 
 	if (const UPDWeaponComponent* Weapon = BoundWeapon.Get())
 	{
@@ -518,7 +713,34 @@ void UPDHUDWidget::HandleHealthChanged(float NewHealth, float InMaxHealth)
 
 void UPDHUDWidget::HandleDamaged(float /*DamageAmount*/, FVector SourceLocation, bool /*bLethal*/)
 {
-	InvalidateLayoutAndVolatility();
+	if (UWorld* World = GetWorld())
+	{
+		const double Now = World->GetTimeSeconds();
+		FVector ViewLocation = SourceLocation;
+		float ViewYaw = 0.f;
+		if (const APDCharacter* Character = BoundCharacter.Get())
+		{
+			ViewLocation = Character->GetActorLocation();
+			ViewYaw = Character->GetControlRotation().Yaw;
+		}
+		if (const APlayerController* OwningPC = GetOwningPlayer())
+		{
+			ViewYaw = OwningPC->GetControlRotation().Yaw;
+		}
+		const FVector ToSource = SourceLocation - ViewLocation;
+		const float SourceYaw = FMath::RadiansToDegrees(FMath::Atan2(ToSource.Y, ToSource.X));
+		FPDDamageArc Arc;
+		Arc.TriggerTime = Now;
+		Arc.RelativeYaw = FRotator::NormalizeAxis(SourceYaw - ViewYaw);
+		DamageArcs.Add(Arc);
+		if (DamageArcs.Num() > MaxDamageArcs)
+		{
+			DamageArcs.RemoveAt(0, DamageArcs.Num() - MaxDamageArcs);
+		}
+		World->GetTimerManager().SetTimer(DamageArcTimerHandle, FTimerDelegate::CreateUObject(this, &UPDHUDWidget::UpdateDamageArcs), DamageArcFastInterval, true);
+		Invalidate(EInvalidateWidgetReason::Paint);
+		UE_LOG(LogPD, Verbose, TEXT("PDHUDWidget damage arc yaw=%.0f"), Arc.RelativeYaw);
+	}
 	ShowDamageIndicator(SourceLocation);
 }
 

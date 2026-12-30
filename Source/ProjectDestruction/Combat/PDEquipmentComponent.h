@@ -48,6 +48,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Combat")
 	EPDEquipmentType GetActiveEquipmentType() const { return ActiveType; }
 
+	/** Developer mode: while true using equipment does not consume charges. Enabling refills both slots to their configured maximum. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Combat")
+	void SetInfiniteCharges(bool bNewInfinite);
+
+	/** True while equipment use does not consume charges (developer mode). */
+	UFUNCTION(BlueprintPure, Category = "PD|Combat")
+	bool IsInfiniteCharges() const;
+
 	/** Broadcast on every FSM transition. ChargesLeft is for the Type slot. */
 	UPROPERTY(BlueprintAssignable, Category = "PD|Combat")
 	FPDOnEquipmentChanged OnEquipmentChanged;
@@ -97,4 +105,11 @@ private:
 
 	/** Set in EndPlay: blocks new equipment actions and timer re-arming after the component shut down. */
 	bool bShuttingDown = false;
+
+	/** Developer mode: no charge is spent while true. */
+	bool bInfiniteCharges = false;
+
+	/** Configured charges captured in BeginPlay, used to refill the slots when infinite charges are enabled. */
+	int32 MaxTacticalCharges = 2;
+	int32 MaxLethalCharges = 2;
 };

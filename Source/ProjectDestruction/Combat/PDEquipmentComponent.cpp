@@ -20,6 +20,8 @@ void UPDEquipmentComponent::BeginPlay()
 	Super::BeginPlay();
 	bShuttingDown = false;
 	CurrentState = EPDEquipmentState::Ready;
+	MaxTacticalCharges = FMath::Max(0, TacticalCharges);
+	MaxLethalCharges = FMath::Max(0, LethalCharges);
 }
 
 void UPDEquipmentComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -55,6 +57,30 @@ void UPDEquipmentComponent::UseLethal()
 	TryUseEquipment(EPDEquipmentType::Lethal);
 }
 
+void UPDEquipmentComponent::SetInfiniteCharges(bool bNewInfinite)
+{
+	if (bInfiniteCharges != bNewInfinite)
+	{
+		bInfiniteCharges = bNewInfinite;
+		if (bInfiniteCharges)
+		{
+			// Both slots always have at least one charge while infinite charges are on.
+			TacticalCharges = FMath::Max(TacticalCharges, FMath::Max(1, MaxTacticalCharges));
+			LethalCharges = FMath::Max(LethalCharges, FMath::Max(1, MaxLethalCharges));
+		}
+		if (!IsOwnerDead())
+		{
+			OnEquipmentChanged.Broadcast(ActiveType, CurrentState, GetChargesForType(ActiveType));
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDEquipment: infinite charges=%d"), bInfiniteCharges ? 1 : 0);
+}
+
+bool UPDEquipmentComponent::IsInfiniteCharges() const
+{
+	return bInfiniteCharges;
+}
+
 void UPDEquipmentComponent::TryUseEquipment(EPDEquipmentType Type)
 {
 	// No new equipment after EndPlay, after death, or while a previous action is still running.
@@ -75,13 +101,17 @@ void UPDEquipmentComponent::TryUseEquipment(EPDEquipmentType Type)
 	}
 
 	ActiveType = Type;
-	if (Type == EPDEquipmentType::Tactical)
+	// Developer mode: the charge is not spent.
+	if (!bInfiniteCharges)
 	{
-		--TacticalCharges;
-	}
-	else
-	{
-		--LethalCharges;
+		if (Type == EPDEquipmentType::Tactical)
+		{
+			--TacticalCharges;
+		}
+		else
+		{
+			--LethalCharges;
+		}
 	}
 
 	SetState(EPDEquipmentState::Equipping);
@@ -116,13 +146,17 @@ void UPDEquipmentComponent::FinishEquip()
 	// A charge spent on equipment that reached Active or Cooldown is not refunded (the item was deployed).
 	if (IsOwnerDead())
 	{
-		if (ActiveType == EPDEquipmentType::Tactical)
+		// With infinite charges nothing was spent, so nothing is refunded (charges stay capped).
+		if (!bInfiniteCharges)
 		{
-			++TacticalCharges;
-		}
-		else
-		{
-			++LethalCharges;
+			if (ActiveType == EPDEquipmentType::Tactical)
+			{
+				++TacticalCharges;
+			}
+			else
+			{
+				++LethalCharges;
+			}
 		}
 		UE_LOG(LogPD, Verbose, TEXT("UPDEquipmentComponent: owner died while equipping; charge refunded."));
 		SetState(EPDEquipmentState::Ready);
@@ -154,8 +188,11 @@ void UPDEquipmentComponent::FinishEquip()
 	}
 	if (IsOwnerDead())
 	{
-		// Died before the item left the hand: refund the charge so it is not lost.
-		if (ActiveType == EPDEquipmentType::Tactical) { ++TacticalCharges; } else { ++LethalCharges; }
+		// Died before the item left the hand: refund the charge so it is not lost (none spent while infinite).
+		if (!bInfiniteCharges)
+		{
+			if (ActiveType == EPDEquipmentType::Tactical) { ++TacticalCharges; } else { ++LethalCharges; }
+		}
 		UE_LOG(LogPD, Verbose, TEXT("UPDEquipmentComponent: owner died during deploy; charge refunded."));
 		SetState(EPDEquipmentState::Ready);
 		return;
@@ -169,8 +206,11 @@ void UPDEquipmentComponent::FinishEquip()
 	}
 	if (IsOwnerDead())
 	{
-		// Died after the deploy hook but before any throwable spawned: refund the charge.
-		if (ActiveType == EPDEquipmentType::Tactical) { ++TacticalCharges; } else { ++LethalCharges; }
+		// Died after the deploy hook but before any throwable spawned: refund the charge (none spent while infinite).
+		if (!bInfiniteCharges)
+		{
+			if (ActiveType == EPDEquipmentType::Tactical) { ++TacticalCharges; } else { ++LethalCharges; }
+		}
 		UE_LOG(LogPD, Verbose, TEXT("UPDEquipmentComponent: owner died before throwable spawn; charge refunded."));
 		SetState(EPDEquipmentState::Ready);
 		return;

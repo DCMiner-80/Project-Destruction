@@ -455,7 +455,11 @@ void UPDWeaponComponent::FireShot()
 	LastFireTime = Now;
 	++ShotIndex;
 
-	--State->CurrentAmmo;
+	// Developer mode: shots never consume ammo, so the magazine stays full and never auto-reloads.
+	if (!bInfiniteAmmo)
+	{
+		--State->CurrentAmmo;
+	}
 	const int32 NewAmmo = State->CurrentAmmo;
 	const int32 ReserveAmmo = State->ReserveAmmo;
 	CurrentBloom = FMath::Min(CurrentBloom + Cfg.BloomPerShot, Cfg.MaxBloom);
@@ -613,6 +617,11 @@ bool UPDWeaponComponent::StartReloadInternal()
 	{
 		return false;
 	}
+	// Developer mode: the magazine is always full, so reload is a no-op.
+	if (bInfiniteAmmo)
+	{
+		return false;
+	}
 
 	// Copy the config: the broadcasts below run while this function would otherwise hold a reference.
 	const FPDWeaponConfig Cfg = GetConfig();
@@ -701,6 +710,19 @@ void UPDWeaponComponent::SelectWeaponSlot(int32 SlotIndex)
 	EquipWeapon(SlotIndex);
 }
 
+bool UPDWeaponComponent::SelectWeaponById(FName WeaponId)
+{
+	for (int32 i = 0; i < Weapons.Num(); ++i)
+	{
+		if (Weapons[i].WeaponId == WeaponId)
+		{
+			SelectWeaponSlot(i);
+			return true;
+		}
+	}
+	return false;
+}
+
 void UPDWeaponComponent::EquipWeapon(int32 NewIndex)
 {
 	if (!Weapons.IsValidIndex(NewIndex))
@@ -750,6 +772,36 @@ void UPDWeaponComponent::RefillAllAmmo()
 	}
 	UE_LOG(LogPD, Verbose, TEXT("PDWeapon: ammo refilled for %d weapons"), Weapons.Num());
 	OnAmmoChanged.Broadcast(GetCurrentAmmo(), GetReserveAmmo());
+}
+
+void UPDWeaponComponent::SetInfiniteAmmo(bool bNewInfinite)
+{
+	if (bInfiniteAmmo != bNewInfinite)
+	{
+		bInfiniteAmmo = bNewInfinite;
+		if (bInfiniteAmmo)
+		{
+			// Stop a running reload and refill every magazine and reserve so all weapons are ready.
+			CancelReload();
+			// Only resizes if a Blueprint changed the weapon list at runtime (not expected in gameplay).
+			if (RuntimeStates.Num() != Weapons.Num())
+			{
+				InitRuntimeStates();
+			}
+			for (int32 i = 0; i < Weapons.Num(); ++i)
+			{
+				RuntimeStates[i].CurrentAmmo = FMath::Max(0, Weapons[i].MagazineSize);
+				RuntimeStates[i].ReserveAmmo = FMath::Max(RuntimeStates[i].ReserveAmmo, FMath::Max(0, Weapons[i].ReserveAmmo));
+			}
+		}
+		OnAmmoChanged.Broadcast(GetCurrentAmmo(), GetReserveAmmo());
+	}
+	UE_LOG(LogPD, Log, TEXT("PDWeapon: infinite ammo=%d"), bInfiniteAmmo ? 1 : 0);
+}
+
+bool UPDWeaponComponent::IsInfiniteAmmo() const
+{
+	return bInfiniteAmmo;
 }
 
 void UPDWeaponComponent::SetHolstered(bool bInHolstered)

@@ -11,6 +11,7 @@
 #include "BehaviorTree/Composites/BTComposite_Sequence.h"
 #include "BehaviorTree/Tasks/BTTask_Wait.h"
 #include "BTTask_PDFireAtTarget.h"
+#include "PDGameMode.h"
 #include "PDHealthComponent.h"
 #include "BTTask_PDSelectStrafePoint.h"
 #include "BTTask_PDStrafeToTarget.h"
@@ -43,6 +44,11 @@ namespace
 	TArray<FPDFireGateEntry> GPDRecentShooters;
 	constexpr int32 PDBotMaxConcurrentShooters = 2;
 	constexpr double PDBotFireWindowSeconds = 1.2;
+
+	// Base (Normal difficulty) fire and pause numbers; difficulty multipliers scale these copies.
+	constexpr float PDBotBaseReactionDelay = 1.1f;
+	constexpr float PDBotBasePauseWait = 1.5f;
+	constexpr float PDBotBasePauseDeviation = 0.6f;
 }
 
 APDBotAIController::APDBotAIController()
@@ -253,7 +259,7 @@ void APDBotAIController::Tick(float DeltaSeconds)
 		const float SeekNow = SeekWorld ? SeekWorld->GetTimeSeconds() : 0.f;
 		// Do not overwrite a fresh flee / dodge order (throwable, incoming MOAB, damage dodge) with a seek move.
 		const bool bFleeing = (SeekNow - LastFleeTime) < 1.0f;
-		if (!bFleeing && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
+		if (!bFleeing && !IsMatchEnded() && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
 		{
 			SeekRetryTime = 1.5f;
 			if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0))
@@ -347,9 +353,9 @@ void APDBotAIController::BuildRuntimeBehaviorTree(UBehaviorTree* Tree)
 	UBTTask_PDSelectStrafePoint* SelectTask = NewObject<UBTTask_PDSelectStrafePoint>(Tree, TEXT("PDSelectStrafePoint"));
 	UBTTask_PDStrafeToTarget* StrafeTask = NewObject<UBTTask_PDStrafeToTarget>(Tree, TEXT("PDStrafeToTarget"));
 	FireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTarget"));
-	UBTTask_Wait* PauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPause"));
-	PauseTask->WaitTime = 1.5f;
-	PauseTask->RandomDeviation = 0.6f;
+	PauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPause"));
+	PauseTask->WaitTime = PDBotBasePauseWait;
+	PauseTask->RandomDeviation = PDBotBasePauseDeviation;
 	AddTaskChild(MainLoop, SelectTask);
 	AddTaskChild(MainLoop, StrafeTask);
 	AddTaskChild(MainLoop, FireTask);
@@ -359,9 +365,9 @@ void APDBotAIController::BuildRuntimeBehaviorTree(UBehaviorTree* Tree)
 	UBTComposite_Sequence* FireLoop = NewObject<UBTComposite_Sequence>(Tree, TEXT("PDFireLoop"));
 	FireLoop->NodeName = TEXT("PD Fire In Place");
 	FallbackFireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTargetFallback"));
-	UBTTask_Wait* FallbackPauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPauseFallback"));
-	FallbackPauseTask->WaitTime = 1.5f;
-	FallbackPauseTask->RandomDeviation = 0.6f;
+	FallbackPauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPauseFallback"));
+	FallbackPauseTask->WaitTime = PDBotBasePauseWait;
+	FallbackPauseTask->RandomDeviation = PDBotBasePauseDeviation;
 	AddTaskChild(FireLoop, FallbackFireTask);
 	AddTaskChild(FireLoop, FallbackPauseTask);
 
@@ -427,8 +433,8 @@ void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
 	// If possession has not built the runtime tree yet, BuildRuntimeBehaviorTree applies the profile later.
 	const int32 TasksUpdated = ApplyArchetypeToTasks();
 	ApplyArchetypeMovement();
-	UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s archetype %d (%s) dmg=%.0f shots=%d interval=%.2f range=%.0f speed=%.0f tasks=%d"),
-		*GetNameSafe(this), ArchetypeIndex, ArchetypeName, ArchetypeDamage, ArchetypeShots, ArchetypeInterval, ArchetypeRange, ArchetypeWalkSpeed, TasksUpdated);
+	UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s archetype %d (%s) dmg=%.0f shots=%d interval=%.2f range=%.0f speed=%.0f tasks=%d diff=%d"),
+		*GetNameSafe(this), ArchetypeIndex, ArchetypeName, ArchetypeDamage, ArchetypeShots, ArchetypeInterval, ArchetypeRange, ArchetypeWalkSpeed, TasksUpdated, GetDifficultyValue());
 }
 
 void APDBotAIController::ApplyArchetypeMovement()
@@ -481,35 +487,121 @@ bool APDBotAIController::CanOpenFireNow(double Now)
 
 int32 APDBotAIController::ApplyArchetypeToTasks()
 {
+	RefreshDifficulty();
 	int32 Updated = 0;
+	if (FireTask != nullptr)
+	{
+		++Updated;
+	}
+	if (FallbackFireTask != nullptr)
+	{
+		++Updated;
+	}
+	return Updated;
+}
+
+int32 APDBotAIController::GetDifficultyValue() const
+{
+	const UWorld* World = GetWorld();
+	if (World != nullptr)
+	{
+		if (const APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
+		{
+			return FMath::Clamp(static_cast<int32>(GameMode->GetDifficulty()), 0, 2);
+		}
+	}
+	return 1; // Normal
+}
+
+void APDBotAIController::ReadDifficultyScale(float& OutReaction, float& OutSpread, float& OutDamage, float& OutPause) const
+{
+	OutReaction = 1.f;
+	OutSpread = 1.f;
+	OutDamage = 1.f;
+	OutPause = 1.f;
+	switch (GetDifficultyValue())
+	{
+	case 0: // Easy
+		OutReaction = 1.4f;
+		OutSpread = 1.35f;
+		OutDamage = 0.70f;
+		OutPause = 1.2f;
+		break;
+	case 2: // Hard
+		OutReaction = 0.70f;
+		OutSpread = 0.75f;
+		OutDamage = 1.25f;
+		OutPause = 0.85f;
+		break;
+	default: // Normal
+		break;
+	}
+}
+
+void APDBotAIController::RefreshDifficulty()
+{
+	float ReactionMult = 1.f;
+	float SpreadMult = 1.f;
+	float DamageMult = 1.f;
+	float PauseMult = 1.f;
+	ReadDifficultyScale(ReactionMult, SpreadMult, DamageMult, PauseMult);
+	DifficultySpreadMultiplier = SpreadMult;
+
 	UBTTask_PDFireAtTarget* Tasks[2] = { FireTask.Get(), FallbackFireTask.Get() };
 	for (UBTTask_PDFireAtTarget* Task : Tasks)
 	{
 		if (Task != nullptr)
 		{
-			Task->FireDamage = ArchetypeDamage;
+			Task->FireDamage = ArchetypeDamage * DamageMult;
 			Task->BurstShots = ArchetypeShots;
 			Task->FireInterval = ArchetypeInterval;
 			Task->MaxRange = ArchetypeRange;
-			++Updated;
+			Task->ReactionDelay = PDBotBaseReactionDelay * ReactionMult;
 		}
 	}
-	return Updated;
+
+	UBTTask_Wait* Waits[2] = { PauseTask.Get(), FallbackPauseTask.Get() };
+	for (UBTTask_Wait* Wait : Waits)
+	{
+		if (Wait != nullptr)
+		{
+			Wait->WaitTime = PDBotBasePauseWait * PauseMult;
+			Wait->RandomDeviation = PDBotBasePauseDeviation;
+		}
+	}
+}
+
+bool APDBotAIController::IsMatchEnded() const
+{
+	const UWorld* World = GetWorld();
+	if (World != nullptr)
+	{
+		if (const APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>())
+		{
+			return GameMode->GetMatchPhase() == EPDMatchPhase::Ended;
+		}
+	}
+	return false;
 }
 
 float APDBotAIController::GetBotAimSpreadDegrees() const
 {
+	float BaseSpread = 2.8f; // Rifle
 	switch (ArchetypeIndex)
 	{
 	case 1:
-		return 3.6f; // SMG
+		BaseSpread = 3.6f; // SMG
+		break;
 	case 2:
-		return 3.2f; // LMG
+		BaseSpread = 3.2f; // LMG
+		break;
 	case 3:
-		return 0.6f; // Sniper
+		BaseSpread = 0.6f; // Sniper
+		break;
 	default:
-		return 2.8f; // Rifle
+		break;
 	}
+	return BaseSpread * DifficultySpreadMultiplier;
 }
 
 void APDBotAIController::HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal)

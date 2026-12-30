@@ -95,6 +95,12 @@ void UPDHealthComponent::ResetHealth()
 	OnHealthChanged.Broadcast(Health, MaxHealth);
 }
 
+void UPDHealthComponent::SetInvulnerable(bool bNewInvulnerable)
+{
+	bInvulnerable = bNewInvulnerable;
+	UE_LOG(LogPD, Log, TEXT("PDHealth: invulnerable=%d on %s"), bInvulnerable ? 1 : 0, *GetNameSafe(GetOwner()));
+}
+
 void UPDHealthComponent::ApplyDirectDamage(float Amount, FVector HitLocation, AActor* Causer, FName BoneName)
 {
 	if (bDead || bInvulnerable || Amount <= 0.f)

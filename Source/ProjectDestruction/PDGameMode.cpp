@@ -1,11 +1,11 @@
 #include "PDGameMode.h"
 
 #include "Air/PDAirSupport.h"
+#include "Combat/PDBotAppearance.h"
 #include "Combat/PDBotAIController.h"
+#include "Combat/PDEquipmentComponent.h"
 #include "Combat/PDHealthComponent.h"
 #include "Combat/PDThrowable.h"
-#include "Components/StaticMeshComponent.h"
-#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
@@ -14,11 +14,16 @@
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Math/RotationMatrix.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/Paths.h"
 #include "Movement/PDCharacter.h"
+#include "PDGameSave.h"
 #include "PDPlayerController.h"
 #include "ProjectDestruction.h"
 #include "TimerManager.h"
 #include "UObject/ConstructorHelpers.h"
+#include "UObject/Package.h"
+#include "UnrealClient.h"
 #include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
@@ -32,11 +37,23 @@ namespace
 
 	// Number of combat profiles in APDBotAIController::ConfigureArchetype (Rifle, SMG, LMG, Sniper).
 	constexpr int32 PDBotArchetypeCount = 4;
+
+	// Save slot and GameUserSettings.ini [PD.Game] keys for stats and settings.
+	const TCHAR* const PDGameSaveSlotName = TEXT("PDGameSave");
+	const TCHAR* const PDGameSettingsSection = TEXT("PD.Game");
+	const TCHAR* const PDBotCountKey = TEXT("BotCount");
+	const TCHAR* const PDDifficultyKey = TEXT("Difficulty");
+	const TCHAR* const PDDeveloperModeKey = TEXT("DeveloperMode");
+
+	// Weapon id of the six-shot grenade launcher (catalog slot 16). Developer Mode starts the player with it.
+	const TCHAR* const PDDevGrenadeLauncherId = TEXT("GL_PD_M32");
+	constexpr int32 PDMinRequestedBots = 1;
+	constexpr int32 PDMaxRequestedBots = 8;
 }
 
 APDGameMode::APDGameMode()
 {
-	// Tick is always on: 5-second PDPerf report and the ?WeaponsTest=1 hook run from here.
+	// Tick is always on: match clock, 5-second PDPerf report and the test hooks run from here.
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bStartWithTickEnabled = true;
 
@@ -62,11 +79,37 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 {
 	Super::InitGame(MapName, Options, ErrorMessage);
 
+	// Fresh match state for this map load.
+	MatchPhase = EPDMatchPhase::Playing;
+	MatchElapsedSeconds = 0.f;
+	LastMatchTimeSeconds = 0.f;
+	bNewBest = false;
+	PlayerKills = 0;
+
+	// Saved settings (pause menu): bot count for the next match and bot difficulty.
+	RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
+	int32 LoadedBotCount = RequestedBotCount;
+	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDBotCountKey, LoadedBotCount, GGameUserSettingsIni))
+	{
+		RequestedBotCount = FMath::Clamp(LoadedBotCount, PDMinRequestedBots, PDMaxRequestedBots);
+	}
+	int32 LoadedDifficulty = static_cast<int32>(Difficulty);
+	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDDifficultyKey, LoadedDifficulty, GGameUserSettingsIni))
+	{
+		Difficulty = static_cast<EPDDifficulty>(FMath::Clamp(LoadedDifficulty, 0, 2));
+	}
+	bool bLoadedDeveloperMode = false;
+	if (GConfig && GConfig->GetBool(PDGameSettingsSection, PDDeveloperModeKey, bLoadedDeveloperMode, GGameUserSettingsIni))
+	{
+		bDeveloperMode = bLoadedDeveloperMode;
+	}
+
 	// Optional map URL option: ?Bots=N overrides TestBotCount for this session (0 = no bots).
 	const FString BotsOption = UGameplayStatics::ParseOption(Options, TEXT("Bots"));
 	if (!BotsOption.IsEmpty())
 	{
 		TestBotCount = FMath::Clamp(FCString::Atoi(*BotsOption), 0, 16);
+		RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: Bots option '%s' -> TestBotCount=%d."), *BotsOption, TestBotCount);
 	}
 
@@ -101,13 +144,72 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	{
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: StickyTest option on, sticky mine in 4.0s."));
 	}
+
+	// Optional map URL option: ?Difficulty=0|1|2 overrides the saved difficulty for this run only.
+	const FString DifficultyOption = UGameplayStatics::ParseOption(Options, TEXT("Difficulty"));
+	if (!DifficultyOption.IsEmpty())
+	{
+		Difficulty = static_cast<EPDDifficulty>(FMath::Clamp(FCString::Atoi(*DifficultyOption), 0, 2));
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: Difficulty option '%s' -> difficulty=%d."), *DifficultyOption, static_cast<int32>(Difficulty));
+	}
+
+	// Optional map URL option: ?Kills=N sets the kill target for this run only.
+	const FString KillsOption = UGameplayStatics::ParseOption(Options, TEXT("Kills"));
+	if (!KillsOption.IsEmpty())
+	{
+		MatchKillTarget = FMath::Clamp(FCString::Atoi(*KillsOption), 1, 999);
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: Kills option '%s' -> MatchKillTarget=%d."), *KillsOption, MatchKillTarget);
+	}
+
+	// Optional map URL option: ?VehicleTest=1 runs the scripted vehicle self-test after StartPlay (test hook).
+	bVehicleTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("VehicleTest")) == TEXT("1");
+	if (bVehicleTestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: VehicleTest option on, scripted vehicle test will run."));
+	}
+
+	// Optional map URL option: ?KillTest=1 kills one bot for the player after 2 s (test hook to reach the kill target fast).
+	bKillTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("KillTest")) == TEXT("1");
+	if (bKillTestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: KillTest option on, one bot will die after 2.0s."));
+	}
+
+	// Optional map URL option: ?DevMode=1 turns developer mode on for this run only (never saved).
+	if (UGameplayStatics::ParseOption(Options, TEXT("DevMode")) == TEXT("1"))
+	{
+		bDeveloperMode = true;
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: DevMode option on (not saved), developer mode for this run."));
+	}
+
+	// Optional map URL option: ?DevTest=1 runs the developer mode self-test. It starts and ends with developer mode off (not saved).
+	bDevTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("DevTest")) == TEXT("1");
+	if (bDevTestEnabled)
+	{
+		bDeveloperMode = false;
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: DevTest option on, developer mode self-test will run."));
+	}
+
+	// Optional map URL option: ?BotShowcase=1 spawns showcase bots in front of the player and saves screenshots (use with ?Bots=0).
+	bBotShowcaseEnabled = UGameplayStatics::ParseOption(Options, TEXT("BotShowcase")) == TEXT("1");
+	if (bBotShowcaseEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: BotShowcase option on, showcase bots will spawn in front of the player."));
+	}
+
+	UE_LOG(LogPD, Log, TEXT("APDGameMode: init done, developer mode=%d."), bDeveloperMode ? 1 : 0);
 }
 
 void APDGameMode::StartPlay()
 {
 	Super::StartPlay();
+	LoadStats();
 	SpawnTestBots();
 	SpawnVehicles();
+	if (bDeveloperMode)
+	{
+		ApplyDeveloperModeToPlayer();
+	}
 
 	if (MOABTestDelay > 0.f)
 	{
@@ -161,6 +263,27 @@ void APDGameMode::StartPlay()
 		GetWorldTimerManager().SetTimer(StickyTestHandle, FTimerDelegate::CreateWeakLambda(this, [this]() { RunStickyTest(); }), 4.f, false);
 	}
 
+	if (bKillTestEnabled)
+	{
+		FTimerHandle KillTestHandle;
+		GetWorldTimerManager().SetTimer(KillTestHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			UWorld* World = GetWorld();
+			APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+			APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+			for (FPDBotSlot& Slot : BotSlots)
+			{
+				APDCharacter* Bot = Slot.Pawn.Get();
+				if (IsValid(Bot) && !Bot->IsDead() && Bot->GetHealthComponent() != nullptr)
+				{
+					Bot->GetHealthComponent()->ApplyDirectDamage(99999.f, Bot->GetActorLocation(), PlayerChar != nullptr ? static_cast<AActor*>(PlayerChar) : static_cast<AActor*>(this));
+					UE_LOG(LogPD, Log, TEXT("PDGameMode: KillTest killed %s."), *Bot->GetName());
+					break;
+				}
+			}
+		}), 2.f, false);
+	}
+
 	if (bWeaponsTestEnabled)
 	{
 		bWeaponsTestActive = true;
@@ -173,8 +296,15 @@ void APDGameMode::StartPlay()
 void APDGameMode::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (MatchPhase == EPDMatchPhase::Playing)
+	{
+		MatchElapsedSeconds += DeltaSeconds;
+	}
 	UpdatePerfStats(DeltaSeconds);
 	UpdateWeaponsTest(DeltaSeconds);
+	UpdateVehicleTest(DeltaSeconds);
+	UpdateDevTest(DeltaSeconds);
+	UpdateBotShowcase(DeltaSeconds);
 }
 
 void APDGameMode::UpdatePerfStats(float DeltaSeconds)
@@ -466,6 +596,12 @@ void APDGameMode::SpawnVehicles()
 		Plane->InitializeVehicle(true, FLinearColor(0.05f, 0.12f, 0.35f, 1.f));
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (fly=1) at (%.0f,%.0f,%.0f)."), PlaneLocation.X, PlaneLocation.Y, PlaneLocation.Z);
 	}
+	const FVector TankLocation = Origin + Right * 860.f + FVector(0.f, 0.f, 110.f);
+	if (APDVehicle* Tank = World->SpawnActor<APDVehicle>(APDVehicle::StaticClass(), FTransform(Face, TankLocation), SpawnParams))
+	{
+		Tank->InitializeTank(FLinearColor(0.16f, 0.22f, 0.08f, 1.f));
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (tank=1) at (%.0f,%.0f,%.0f)."), TankLocation.X, TankLocation.Y, TankLocation.Z);
+	}
 }
 
 void APDGameMode::RespawnPlayer(APlayerController* PlayerController)
@@ -476,14 +612,16 @@ void APDGameMode::RespawnPlayer(APlayerController* PlayerController)
 	}
 
 	APawn* OldPawn = PlayerController->GetPawn();
+	if (APDVehicle* Vehicle = Cast<APDVehicle>(OldPawn))
+	{
+		// Put the hidden driver back in the world first (even from high in the plane), then destroy that old character.
+		Vehicle->ForceExitVehicle(PlayerController);
+		OldPawn = PlayerController->GetPawn();
+	}
 	if (OldPawn != nullptr)
 	{
 		PlayerController->UnPossess();
-		// A vehicle is never destroyed with the player: it stays parked for the next life.
-		if (!OldPawn->IsA(APDVehicle::StaticClass()))
-		{
-			OldPawn->Destroy();
-		}
+		OldPawn->Destroy();
 	}
 
 	RestartPlayer(PlayerController);
@@ -494,9 +632,9 @@ bool APDGameMode::RequestMOAB(APDCharacter* Caller)
 {
 	UE_LOG(LogPD, Verbose, TEXT("PDGameMode: RequestMOAB called by %s."), Caller ? *Caller->GetName() : TEXT("null"));
 	UWorld* World = GetWorld();
-	if (!World || Caller == nullptr || Caller->IsDead())
+	if (!World || Caller == nullptr || Caller->IsDead() || MatchPhase != EPDMatchPhase::Playing)
 	{
-		UE_LOG(LogPD, Verbose, TEXT("PDGameMode: MOAB request ignored (caller null or dead)."));
+		UE_LOG(LogPD, Verbose, TEXT("PDGameMode: MOAB request ignored (caller null or dead, or the match is over)."));
 		return false;
 	}
 
@@ -591,21 +729,8 @@ APDCharacter* APDGameMode::SpawnBotAtTransform(const FTransform& SpawnTransform,
 		BotAI->ConfigureArchetype(ArchetypeIndex);
 	}
 
-	// Greybox body so bots are visible without a skeletal mesh.
-	if (UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")))
-	{
-		UStaticMeshComponent* BodyMesh = NewObject<UStaticMeshComponent>(Bot, TEXT("PDBotBodyMesh"));
-		BodyMesh->SetStaticMesh(CubeMesh);
-		BodyMesh->SetRelativeScale3D(FVector(0.7f, 0.7f, 1.75f));
-		// Visual only: no collision (shots and movement use the capsule) and no navigation influence.
-		// A moving nav-relevant mesh makes the runtime navmesh rebuild tiles every frame, which
-		// made bot MoveToLocation requests fail.
-		BodyMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		BodyMesh->SetGenerateOverlapEvents(false);
-		BodyMesh->SetCanEverAffectNavigation(false);
-		BodyMesh->SetupAttachment(Bot->GetRootComponent());
-		BodyMesh->RegisterComponent();
-	}
+	// Skull-cyborg look built from engine basic shapes (visual only: no collision, no nav influence).
+	PDBotAppearance::Attach(Bot, ArchetypeIndex);
 
 	// Kill tracking: one handler for all bots, it processes every dead-and-uncounted slot.
 	if (UPDHealthComponent* Health = Bot->FindComponentByClass<UPDHealthComponent>())
@@ -648,6 +773,11 @@ void APDGameMode::ProcessDeadBots()
 		}
 
 		Slot.bCountedDead = true;
+		if (MatchPhase == EPDMatchPhase::Ended)
+		{
+			// Kills that land after the end screen (a second dead bot, a late MOAB or sticky mine) do not change the result.
+			continue;
+		}
 		++PlayerKills;
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
 
@@ -662,16 +792,25 @@ void APDGameMode::ProcessDeadBots()
 			}
 		}
 
-		// Respawn wave: same transform, same archetype, after BotRespawnDelay seconds.
-		const float Delay = FMath::Max(BotRespawnDelay, 0.05f);
-		World->GetTimerManager().SetTimer(Slot.RespawnTimer, FTimerDelegate::CreateWeakLambda(this, [this, SlotIndex]() { RespawnBotSlot(SlotIndex); }), Delay, false);
-		UE_LOG(LogPD, Verbose, TEXT("PDGameMode: bot slot %d respawns in %.1fs."), SlotIndex, Delay);
+		// Match loop: the killing blow that reaches the target ends the match (no more respawns).
+		if (MatchPhase == EPDMatchPhase::Playing && PlayerKills >= MatchKillTarget)
+		{
+			EndMatch();
+		}
+
+		// Respawn wave: same transform, same archetype, after BotRespawnDelay seconds (only while Playing).
+		if (MatchPhase == EPDMatchPhase::Playing)
+		{
+			const float Delay = FMath::Max(BotRespawnDelay, 0.05f);
+			World->GetTimerManager().SetTimer(Slot.RespawnTimer, FTimerDelegate::CreateWeakLambda(this, [this, SlotIndex]() { RespawnBotSlot(SlotIndex); }), Delay, false);
+			UE_LOG(LogPD, Verbose, TEXT("PDGameMode: bot slot %d respawns in %.1fs."), SlotIndex, Delay);
+		}
 	}
 }
 
 void APDGameMode::RespawnBotSlot(int32 SlotIndex)
 {
-	if (!BotSlots.IsValidIndex(SlotIndex))
+	if (MatchPhase != EPDMatchPhase::Playing || !BotSlots.IsValidIndex(SlotIndex))
 	{
 		return;
 	}
@@ -752,4 +891,531 @@ void APDGameMode::RunStickyTest()
 	APDThrowable* Sticky = APDThrowable::SpawnThrowable(World, EPDThrowableKind::StickyMine, SpawnLoc, Direction * 1700.f, PlayerChar, PlayerChar->GetController());
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: StickyTest spawned sticky=%s at (%.0f,%.0f,%.0f) toward (%.0f,%.0f,%.0f) bot=%s."),
 		*GetNameSafe(Sticky), SpawnLoc.X, SpawnLoc.Y, SpawnLoc.Z, Target.X, Target.Y, Target.Z, *TargetBot->GetName());
+}
+
+void APDGameMode::SetDifficulty(EPDDifficulty NewDifficulty)
+{
+	Difficulty = static_cast<EPDDifficulty>(FMath::Clamp(static_cast<int32>(NewDifficulty), 0, 2));
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSettingsSection, PDDifficultyKey, static_cast<int32>(Difficulty), GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: difficulty=%d"), static_cast<int32>(Difficulty));
+}
+
+void APDGameMode::SetRequestedBotCount(int32 NewCount)
+{
+	RequestedBotCount = FMath::Clamp(NewCount, PDMinRequestedBots, PDMaxRequestedBots);
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSettingsSection, PDBotCountKey, RequestedBotCount, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: requested bot count=%d"), RequestedBotCount);
+}
+
+// ------------------------------------------------------------------ Developer mode
+
+void APDGameMode::SetDeveloperMode(bool bNewEnabled)
+{
+	ApplyDeveloperModeSetting(bNewEnabled, true);
+}
+
+void APDGameMode::ApplyDeveloperModeSetting(bool bNewEnabled, bool bSave)
+{
+	bDeveloperMode = bNewEnabled;
+	if (bSave && GConfig)
+	{
+		GConfig->SetBool(PDGameSettingsSection, PDDeveloperModeKey, bDeveloperMode, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	ApplyDeveloperModeToPlayer();
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: developer mode=%d"), bDeveloperMode ? 1 : 0);
+}
+
+void APDGameMode::ApplyDeveloperModeToPlayer()
+{
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+	// While driving or flying the pawn is the vehicle: apply to the hidden driver character instead.
+	if (PlayerChar == nullptr && PC != nullptr)
+	{
+		if (const APDVehicle* Vehicle = Cast<APDVehicle>(PC->GetPawn()))
+		{
+			PlayerChar = Vehicle->GetDriverCharacter();
+		}
+	}
+	UPDHealthComponent* Health = PlayerChar ? PlayerChar->GetHealthComponent() : nullptr;
+	UPDWeaponComponent* Weapon = PlayerChar ? PlayerChar->GetWeaponComponent() : nullptr;
+	UPDEquipmentComponent* Equipment = PlayerChar ? PlayerChar->GetEquipmentComponent() : nullptr;
+
+	bool bChanged = false;
+	if (Health != nullptr && Health->IsInvulnerable() != bDeveloperMode)
+	{
+		Health->SetInvulnerable(bDeveloperMode);
+		bChanged = true;
+	}
+	if (Weapon != nullptr && Weapon->IsInfiniteAmmo() != bDeveloperMode)
+	{
+		Weapon->SetInfiniteAmmo(bDeveloperMode);
+		bChanged = true;
+	}
+	if (Equipment != nullptr && Equipment->IsInfiniteCharges() != bDeveloperMode)
+	{
+		Equipment->SetInfiniteCharges(bDeveloperMode);
+		bChanged = true;
+	}
+
+	if (bDeveloperMode)
+	{
+		// Turning developer mode on (or binding a fresh pawn while it is on): full health and the M32 in hand.
+		// SetInfiniteAmmo(true) above already filled every magazine and reserve, and nothing uses ammo while it is on.
+		if (Health != nullptr && !Health->IsDead() && Health->GetHealth() < Health->GetMaxHealth())
+		{
+			Health->ResetHealth();
+		}
+		if (Weapon != nullptr && Weapon->GetCurrentWeaponId() != FName(PDDevGrenadeLauncherId) && Weapon->SelectWeaponById(PDDevGrenadeLauncherId))
+		{
+			UE_LOG(LogPD, Log, TEXT("PDDev: equipped %s."), *Weapon->GetCurrentWeaponName());
+		}
+	}
+
+	if (bChanged)
+	{
+		UE_LOG(LogPD, Log, TEXT("PDDev: applied dev=%d to %s (invulnerable=%d infiniteAmmo=%d)"),
+			bDeveloperMode ? 1 : 0, *GetNameSafe(PlayerChar),
+			(Health && Health->IsInvulnerable()) ? 1 : 0, (Weapon && Weapon->IsInfiniteAmmo()) ? 1 : 0);
+	}
+}
+
+// ?DevTest=1: enable developer mode (must equip the M32 Grenade Launcher), take 500 damage (must be ignored),
+// fire slot 0 for 1.6 s (ammo must stay full), disable it, then take 10 damage (must hurt again).
+// Logs PDDev: SELFTEST PASS or FAIL.
+void APDGameMode::UpdateDevTest(float DeltaSeconds)
+{
+	if (!bDevTestEnabled || DevTestPhase >= 5)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+	UPDHealthComponent* Health = PlayerChar ? PlayerChar->GetHealthComponent() : nullptr;
+	UPDWeaponComponent* Weapon = PlayerChar ? PlayerChar->GetWeaponComponent() : nullptr;
+	if (PlayerChar == nullptr || Health == nullptr || Weapon == nullptr)
+	{
+		return; // Wait for the player pawn.
+	}
+
+	DevTestTime += DeltaSeconds;
+	switch (DevTestPhase)
+	{
+	case 0:
+		if (DevTestTime < 2.f)
+		{
+			break;
+		}
+		ApplyDeveloperModeSetting(true, false);
+		bDevTestGrenadeLauncher = Weapon->GetCurrentWeaponId() == FName(PDDevGrenadeLauncherId);
+		UE_LOG(LogPD, Log, TEXT("PDDev: test enabled developer mode (health=%.0f weapon=%s)"), Health->GetHealth(), *Weapon->GetCurrentWeaponName());
+		DevTestPhase = 1;
+		DevTestTime = 0.f;
+		break;
+	case 1:
+		if (DevTestTime < 0.2f)
+		{
+			break;
+		}
+		Health->ApplyDirectDamage(500.f, PlayerChar->GetActorLocation(), this);
+		bDevTestDamageBlocked = !Health->IsDead() && Health->GetHealth() >= Health->GetMaxHealth() - 0.01f;
+		UE_LOG(LogPD, Log, TEXT("PDDev: 500 damage -> health=%.0f dead=%d blocked=%d"), Health->GetHealth(), Health->IsDead() ? 1 : 0, bDevTestDamageBlocked ? 1 : 0);
+		// Fire slot 0 (M4A1, full-auto) so the ammo check covers continuous fire.
+		Weapon->SelectWeaponSlot(0);
+		DevTestMagazine = FMath::Max(1, Weapon->GetMagazineSize());
+		Weapon->StartFire();
+		DevTestPhase = 2;
+		DevTestTime = 0.f;
+		break;
+	case 2:
+		if (DevTestTime < 1.6f)
+		{
+			break;
+		}
+		Weapon->StopFire();
+		bDevTestAmmoHeld = Weapon->IsInfiniteAmmo() && Weapon->GetCurrentAmmo() == DevTestMagazine && Weapon->GetCurrentAmmo() == Weapon->GetMagazineSize();
+		UE_LOG(LogPD, Log, TEXT("PDDev: after firing ammo=%d/%d magazine=%d held=%d"), Weapon->GetCurrentAmmo(), Weapon->GetReserveAmmo(), DevTestMagazine, bDevTestAmmoHeld ? 1 : 0);
+		DevTestPhase = 3;
+		DevTestTime = 0.f;
+		break;
+	case 3:
+		if (DevTestTime < 0.2f)
+		{
+			break;
+		}
+		ApplyDeveloperModeSetting(false, false);
+		DevTestPhase = 4;
+		DevTestTime = 0.f;
+		break;
+	case 4:
+		if (DevTestTime < 0.2f)
+		{
+			break;
+		}
+		{
+			const float Before = Health->GetHealth();
+			Health->ApplyDirectDamage(10.f, PlayerChar->GetActorLocation(), this);
+			const float After = Health->GetHealth();
+			const bool bOffRestores = !Health->IsInvulnerable() && !Weapon->IsInfiniteAmmo() && After < Before - 0.01f;
+			if (bDevTestDamageBlocked && bDevTestAmmoHeld && bOffRestores && bDevTestGrenadeLauncher)
+			{
+				UE_LOG(LogPD, Log, TEXT("PDDev: SELFTEST PASS health=%.0f ammo=%d/%d magazine=%d offcheck=%.0f-%.0f grenade=1"), After, Weapon->GetCurrentAmmo(), Weapon->GetReserveAmmo(), DevTestMagazine, Before, After);
+			}
+			else
+			{
+				UE_LOG(LogPD, Warning, TEXT("PDDev: SELFTEST FAIL: damageBlocked=%d ammoHeld=%d offRestores=%d grenade=%d"), bDevTestDamageBlocked ? 1 : 0, bDevTestAmmoHeld ? 1 : 0, bOffRestores ? 1 : 0, bDevTestGrenadeLauncher ? 1 : 0);
+			}
+			UE_LOG(LogPD, Log, TEXT("PDDev: test done"));
+		}
+		DevTestPhase = 5;
+		break;
+	default:
+		break;
+	}
+}
+
+// ?BotShowcase=1: spawns the 4 archetypes in front of the player, saves a lineup screenshot and a close-up
+// of archetype 0. Screenshots are written without UI to Saved/Screenshots/PDBotShowcase*.png.
+int32 APDGameMode::SpawnBotShowcase()
+{
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+	if (World == nullptr || PC == nullptr || PlayerChar == nullptr)
+	{
+		return 0;
+	}
+
+	const FVector PlayerLoc = PlayerChar->GetActorLocation();
+	const FRotator FlatYaw(0.f, PC->GetControlRotation().Yaw, 0.f);
+	const FRotationMatrix FlatMatrix(FlatYaw);
+	const FVector Fwd = FlatMatrix.GetUnitAxis(EAxis::X);
+	const FVector Right = FlatMatrix.GetUnitAxis(EAxis::Y);
+
+	struct FPDShowcaseSlot
+	{
+		float Forward = 0.f;
+		float Right = 0.f;
+		int32 Archetype = 0;
+	};
+	static const FPDShowcaseSlot Slots[] = {
+		{ 150.f, 0.f, 0 },
+		{ 300.f, -90.f, 1 },
+		{ 300.f, 90.f, 2 },
+		{ 420.f, 0.f, 3 },
+	};
+
+	for (TWeakObjectPtr<APDCharacter>& Old : ShowcaseBots)
+	{
+		if (APDCharacter* OldBot = Old.Get())
+		{
+			if (IsValid(OldBot))
+			{
+				OldBot->Destroy();
+			}
+		}
+	}
+	ShowcaseBots.Reset();
+
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	for (const FPDShowcaseSlot& Slot : Slots)
+	{
+		const FVector Location = PlayerLoc + Fwd * Slot.Forward + Right * Slot.Right;
+		const float FaceYaw = (PlayerLoc - Location).Rotation().Yaw;
+		const FTransform SpawnTransform(FRotator(0.f, FaceYaw, 0.f), Location);
+		APDCharacter* ShowBot = World->SpawnActor<APDCharacter>(APDCharacter::StaticClass(), SpawnTransform, SpawnParams);
+		if (ShowBot == nullptr)
+		{
+			continue;
+		}
+		ShowBot->AIControllerClass = nullptr;
+		ShowBot->AutoPossessAI = EAutoPossessAI::Disabled;
+		ShowcaseBots.Add(ShowBot);
+		PDBotAppearance::Attach(ShowBot, Slot.Archetype);
+	}
+	UE_LOG(LogPD, Log, TEXT("PDBotShowcase: spawned %d showcase bots."), ShowcaseBots.Num());
+	return ShowcaseBots.Num();
+}
+
+void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
+{
+	if (!bBotShowcaseEnabled || BotShowcasePhase >= 5)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	APDCharacter* PlayerChar = PC ? Cast<APDCharacter>(PC->GetPawn()) : nullptr;
+	if (World == nullptr || PC == nullptr || PlayerChar == nullptr)
+	{
+		return;
+	}
+
+	BotShowcaseTime += DeltaSeconds;
+	switch (BotShowcasePhase)
+	{
+	case 0:
+		if (BotShowcaseTime < 1.5f)
+		{
+			break;
+		}
+		if (SpawnBotShowcase() > 0)
+		{
+			BotShowcaseTime = 0.f;
+			BotShowcasePhase = 1;
+		}
+		break;
+	case 1:
+		if (BotShowcaseTime < 1.5f)
+		{
+			break;
+		}
+		if (ShowcaseBots.Num() > 0 && ShowcaseBots[0].IsValid())
+		{
+			// Eye height is capsule half height (88) minus the camera eye offset (24) = 64 above the capsule centre.
+			const FVector Eye = PlayerChar->GetActorLocation() + FVector(0.f, 0.f, 64.f);
+			const FVector HeadTarget = ShowcaseBots[0]->GetActorLocation() + FVector(0.f, 0.f, 70.f);
+			PC->SetControlRotation((HeadTarget - Eye).Rotation());
+		}
+		BotShowcaseTime = 0.f;
+		BotShowcasePhase = 2;
+		break;
+	case 2:
+		if (BotShowcaseTime < 1.2f)
+		{
+			break;
+		}
+		{
+			const FString ShotPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDBotShowcase.png"));
+			FScreenshotRequest::RequestScreenshot(ShotPath, false, false);
+			UE_LOG(LogPD, Log, TEXT("PDBotShowcase: screenshot requested %s"), *ShotPath);
+		}
+		BotShowcaseTime = 0.f;
+		BotShowcasePhase = 3;
+		break;
+	case 3:
+		if (BotShowcaseTime < 1.2f)
+		{
+			break;
+		}
+		if (ShowcaseBots.Num() > 0 && ShowcaseBots[0].IsValid())
+		{
+			// Close-up: step 85 cm in front of the first bot and look at its skull.
+			APDCharacter* FrontBot = ShowcaseBots[0].Get();
+			const FVector BotLoc = FrontBot->GetActorLocation();
+			FVector ToPlayer = PlayerChar->GetActorLocation() - BotLoc;
+			ToPlayer.Z = 0.f;
+			ToPlayer = ToPlayer.GetSafeNormal();
+			if (ToPlayer.IsNearlyZero())
+			{
+				ToPlayer = PlayerChar->GetActorForwardVector();
+			}
+			const FVector CloseLoc = BotLoc + ToPlayer * 85.f;
+			PlayerChar->SetActorLocation(CloseLoc, false, nullptr, ETeleportType::TeleportPhysics);
+			const FVector Eye = CloseLoc + FVector(0.f, 0.f, 64.f);
+			const FVector HeadTarget = BotLoc + FVector(0.f, 0.f, 70.f);
+			PC->SetControlRotation((HeadTarget - Eye).Rotation());
+			BotShowcaseTime = 0.f;
+			BotShowcasePhase = 4;
+		}
+		break;
+	case 4:
+		if (BotShowcaseTime < 0.5f)
+		{
+			break;
+		}
+		{
+			const FString ShotPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDBotShowcaseClose.png"));
+			FScreenshotRequest::RequestScreenshot(ShotPath, false, false);
+			UE_LOG(LogPD, Log, TEXT("PDBotShowcase: screenshot requested %s"), *ShotPath);
+		}
+		BotShowcasePhase = 5;
+		break;
+	default:
+		break;
+	}
+}
+
+
+void APDGameMode::LoadStats()
+{
+	BestKills = 0;
+	BestTimeSeconds = 0.f;
+	TotalKills = 0;
+	MatchesPlayed = 0;
+	if (!UGameplayStatics::DoesSaveGameExist(PDGameSaveSlotName, 0))
+	{
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: no saved stats yet."));
+		return;
+	}
+	UPDGameSave* Loaded = Cast<UPDGameSave>(UGameplayStatics::LoadGameFromSlot(PDGameSaveSlotName, 0));
+	if (Loaded == nullptr)
+	{
+		UE_LOG(LogPD, Warning, TEXT("PDGameMode: failed to load save slot %s."), PDGameSaveSlotName);
+		return;
+	}
+	BestKills = FMath::Max(0, Loaded->BestKills);
+	BestTimeSeconds = FMath::Max(0.f, Loaded->BestTimeSeconds);
+	TotalKills = FMath::Max(0, Loaded->TotalKills);
+	MatchesPlayed = FMath::Max(0, Loaded->MatchesPlayed);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: stats loaded best=%d besttime=%.1f total=%d matches=%d"), BestKills, BestTimeSeconds, TotalKills, MatchesPlayed);
+}
+
+void APDGameMode::SaveStats() const
+{
+	UPDGameSave* SaveObject = NewObject<UPDGameSave>(GetTransientPackage());
+	SaveObject->BestKills = BestKills;
+	SaveObject->BestTimeSeconds = BestTimeSeconds;
+	SaveObject->TotalKills = TotalKills;
+	SaveObject->MatchesPlayed = MatchesPlayed;
+	if (!UGameplayStatics::SaveGameToSlot(SaveObject, PDGameSaveSlotName, 0))
+	{
+		UE_LOG(LogPD, Warning, TEXT("PDGameMode: failed to save stats to slot %s."), PDGameSaveSlotName);
+	}
+}
+
+void APDGameMode::EndMatch()
+{
+	if (MatchPhase == EPDMatchPhase::Ended)
+	{
+		return;
+	}
+	MatchPhase = EPDMatchPhase::Ended;
+	if (UWorld* World = GetWorld())
+	{
+		for (FPDBotSlot& Slot : BotSlots)
+		{
+			World->GetTimerManager().ClearTimer(Slot.RespawnTimer);
+		}
+	}
+	LastMatchTimeSeconds = MatchElapsedSeconds;
+
+	// Best run = most kills, then fastest time to that kill count.
+	const bool bFirstBest = BestKills <= 0;
+	const bool bMoreKills = PlayerKills > BestKills;
+	const bool bSameKillsFaster = PlayerKills == BestKills && (BestTimeSeconds <= 0.f || LastMatchTimeSeconds < BestTimeSeconds);
+	bNewBest = bFirstBest || bMoreKills || bSameKillsFaster;
+	if (bFirstBest || bMoreKills)
+	{
+		BestKills = PlayerKills;
+		BestTimeSeconds = LastMatchTimeSeconds;
+	}
+	else if (bSameKillsFaster)
+	{
+		BestTimeSeconds = LastMatchTimeSeconds;
+	}
+	TotalKills += PlayerKills;
+	++MatchesPlayed;
+	SaveStats();
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended kills=%d time=%.1f newbest=%d"), PlayerKills, LastMatchTimeSeconds, bNewBest ? 1 : 0);
+}
+
+void APDGameMode::RestartMatch()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+
+	// Stop pending respawn timers and remove the old bots.
+	for (FPDBotSlot& Slot : BotSlots)
+	{
+		World->GetTimerManager().ClearTimer(Slot.RespawnTimer);
+	}
+	for (TObjectPtr<APawn>& Entry : SpawnedBots)
+	{
+		if (IsValid(Entry))
+		{
+			// Destroy the bot's AI controller too, or every restart leaves one more controller in the world.
+			if (AController* BotController = Entry->GetController())
+			{
+				BotController->Destroy();
+			}
+			Entry->Destroy();
+		}
+	}
+	SpawnedBots.Reset();
+	BotSlots.Reset();
+
+	// Give the player back to foot first so a driver character is not left hidden in an old vehicle.
+	APlayerController* PC = World->GetFirstPlayerController();
+	if (PC)
+	{
+		if (APDVehicle* Vehicle = Cast<APDVehicle>(PC->GetPawn()))
+		{
+			Vehicle->ForceExitVehicle(PC);
+		}
+		APDCharacter* PlayerChar = Cast<APDCharacter>(PC->GetPawn());
+		if (PlayerChar == nullptr || PlayerChar->IsDead())
+		{
+			RespawnPlayer(PC);
+		}
+	}
+
+	// Fresh vehicles and a fresh match.
+	for (TActorIterator<APDVehicle> It(World); It; ++It)
+	{
+		if (IsValid(*It))
+		{
+			It->Destroy();
+		}
+	}
+	PlayerKills = 0;
+	MatchElapsedSeconds = 0.f;
+	LastMatchTimeSeconds = 0.f;
+	bNewBest = false;
+	MatchPhase = EPDMatchPhase::Playing;
+	LastMOABTime = -1000.f;
+	TestBotCount = FMath::Clamp(RequestedBotCount, PDMinRequestedBots, PDMaxRequestedBots);
+
+	SpawnVehicles();
+	SpawnTestBots();
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d"), TestBotCount);
+}
+
+void APDGameMode::UpdateVehicleTest(float DeltaSeconds)
+{
+	if (!bVehicleTestEnabled || bVehicleTestDone)
+	{
+		return;
+	}
+	VehicleTestTime += DeltaSeconds;
+	if (VehicleTestTime < 1.f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	if (PC == nullptr)
+	{
+		return;
+	}
+	// The test enters vehicles (the pawn stops being a character), so keep the first character pointer for the whole test.
+	if (!VehicleTestCharacter.IsValid())
+	{
+		APDCharacter* Character = Cast<APDCharacter>(PC->GetPawn());
+		if (Character == nullptr || Character->IsDead())
+		{
+			return;
+		}
+		VehicleTestCharacter = Character;
+	}
+	if (!APDVehicle::TickSelfTest(VehicleTestCharacter.Get(), PC, DeltaSeconds))
+	{
+		bVehicleTestDone = true;
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: vehicle self-test done."));
+	}
 }

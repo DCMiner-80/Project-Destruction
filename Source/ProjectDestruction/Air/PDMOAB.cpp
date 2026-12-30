@@ -17,9 +17,9 @@ namespace
 {
 	constexpr float BombGravity = 980.f;
 	constexpr float BombFallbackLife = 12.f;
-	const TCHAR* const CubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
-	const TCHAR* const SpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
-	const TCHAR* const CylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
+	const TCHAR* const MOABCubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
+	const TCHAR* const MOABSpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
+	const TCHAR* const MOABCylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
 }
 
 APDMOAB::APDMOAB()
@@ -74,9 +74,9 @@ void APDMOAB::BuildVisuals()
 	}
 	bVisualsBuilt = true;
 
-	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, CubePath);
-	UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, SpherePath);
-	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, CylinderPath);
+	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, MOABCubePath);
+	UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, MOABSpherePath);
+	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, MOABCylinderPath);
 
 	UMaterialInstanceDynamic* BodyMID = FPDFX::MakeBasicMID(this, FLinearColor(0.055f, 0.070f, 0.036f, 1.f), 0.55f);   // olive drab
 	UMaterialInstanceDynamic* DarkMID = FPDFX::MakeBasicMID(this, FLinearColor(0.025f, 0.028f, 0.030f, 1.f), 0.45f);

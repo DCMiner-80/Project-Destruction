@@ -42,6 +42,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Combat")
 	bool IsDead() const { return bDead; }
 
+	/** Sets runtime invulnerability (developer mode). While true the component ignores all damage. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Combat")
+	void SetInvulnerable(bool bNewInvulnerable);
+
+	/** True while the component ignores all damage. */
+	UFUNCTION(BlueprintPure, Category = "PD|Combat")
+	bool IsInvulnerable() const { return bInvulnerable; }
+
 	/** Health as 0..1, for HUD bars. */
 	UFUNCTION(BlueprintPure, Category = "PD|Combat")
 	float GetHealthPercent() const { return MaxHealth > 0.f ? Health / MaxHealth : 0.f; }

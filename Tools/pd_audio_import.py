@@ -19,6 +19,8 @@ SRC_DIR = os.path.join(PROJ, 'Tools', 'audio_src')
 OUT = r'C:\Users\Dcimi\AppData\Local\Temp\pd_audio_out.txt'
 AUDIO_PATH = '/Game/PD/Audio'
 NAMES = ['Footstep', 'Land', 'ShellCasing', 'Gunfire', 'HeadshotChime', 'Reload', 'Slide', 'Mantle']
+# Looping vehicle engine waves: imported as SoundWaves only (no SoundCue), looping flag set.
+LOOP_NAMES = ['CarEngine', 'PlaneEngine']
 
 LINES = []
 T0 = time.time()
@@ -41,7 +43,7 @@ EAL = unreal.EditorAssetLibrary
 
 def import_wavs():
     tasks = []
-    for name in NAMES:
+    for name in NAMES + LOOP_NAMES:
         fn = os.path.join(SRC_DIR, 'SW_%s.wav' % name)
         if not os.path.isfile(fn):
             log('WAV MISSING', fn)
@@ -96,8 +98,26 @@ def verify():
             'SW_' + name, float(dur) if dur is not None else -1.0, sr, cue_ok, cue_path if cue_wave else 'None'))
         if cue_ok:
             ok += 1
-    log('waves+cues ok: %d / %d, missing: %s' % (ok, len(NAMES), missing if missing else 'none'))
-    log('STATUS', 'OK' if (ok == len(NAMES) and not missing) else 'PARTIAL')
+    loop_ok = 0
+    for name in LOOP_NAMES:
+        wpath = AUDIO_PATH + '/SW_' + name
+        wave = unreal.load_asset(wpath)
+        if wave is None:
+            missing.append(name)
+            log('LOOP WAVE MISSING', wpath)
+            continue
+        try:
+            wave.set_editor_property('looping', True)
+            EAL.save_loaded_asset(wave)
+            looping = bool(wave.get_editor_property('looping'))
+        except Exception as e:
+            looping = False
+            log('  loop ERR', name, e)
+        log('%-14s exists=1 looping=%s' % ('SW_' + name, looping))
+        if looping:
+            loop_ok += 1
+    log('waves+cues ok: %d / %d, loops ok: %d / %d, missing: %s' % (ok, len(NAMES), loop_ok, len(LOOP_NAMES), missing if missing else 'none'))
+    log('STATUS', 'OK' if (ok == len(NAMES) and loop_ok == len(LOOP_NAMES) and not missing) else 'PARTIAL')
 
 
 def main():

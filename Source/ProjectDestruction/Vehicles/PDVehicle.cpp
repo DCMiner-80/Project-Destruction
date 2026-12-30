@@ -1,8 +1,11 @@
 #include "Vehicles/PDVehicle.h"
 
 #include "Camera/CameraComponent.h"
+#include "Combat/PDHealthComponent.h"
+#include "Components/AudioComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/DamageEvents.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -12,6 +15,7 @@
 #include "Movement/PDCharacter.h"
 #include "PDCoreTypes.h"
 #include "ProjectDestruction.h"
+#include "Sound/SoundWave.h"
 
 namespace
 {
@@ -31,6 +35,39 @@ namespace
 	constexpr float FlyMaxZ = 3400.f;
 
 	constexpr float CastHalfHeight = 70.f;
+
+	// Vehicle health and damage tuning.
+	constexpr float PDVehicleCarHealth = 200.f;
+	constexpr float PDVehiclePlaneHealth = 150.f;
+	constexpr float PDVehicleTankHealth = 400.f;
+	constexpr float PDVehicleRunOverSpeed = 450.f;
+	constexpr float PDVehicleCrashSpeed = 550.f;
+	constexpr float PDVehicleRunOverDamage = 60.f;
+	constexpr float PDVehicleRunOverRadius = 180.f;
+	constexpr float PDVehicleBlastRadius = 500.f;
+	constexpr float PDVehicleBlastDamage = 120.f;
+	constexpr float PDVehicleTankCannonDamage = 80.f;
+	constexpr float PDVehicleTankCannonCooldown = 0.9f;
+	constexpr float PDVehicleTankCannonRange = 8000.f;
+	constexpr float PDVehiclePlaneCrashSpeed = 1400.f;
+	constexpr float PDVehicleCrashCooldown = 0.35f;
+	constexpr float PDVehicleRunOverCooldown = 1.f;
+
+	/** Ground height under a point for traces that ignore one vehicle. */
+	float PDVehicleTraceGroundZ(UWorld* World, const FVector& Location, const AActor* Ignore)
+	{
+		if (World == nullptr)
+		{
+			return Location.Z - CastHalfHeight;
+		}
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleGround), false, Ignore);
+		FHitResult Hit;
+		if (World->LineTraceSingleByChannel(Hit, Location + FVector(0.f, 0.f, 100.f), Location - FVector(0.f, 0.f, 6000.f), PDChannels::WeaponTrace, Params))
+		{
+			return Hit.ImpactPoint.Z;
+		}
+		return Location.Z - CastHalfHeight;
+	}
 }
 
 APDVehicle::APDVehicle()
@@ -61,7 +98,9 @@ APDVehicle::APDVehicle()
 	Cabin = MakePart(TEXT("Cabin"));
 	Wing = MakePart(TEXT("Wing"));
 	TailFin = MakePart(TEXT("TailFin"));
-	for (UStaticMeshComponent* Part : { Cabin, Wing, TailFin })
+	Turret = MakePart(TEXT("Turret"));
+	Barrel = MakePart(TEXT("Barrel"));
+	for (UStaticMeshComponent* Part : { Cabin.Get(), Wing.Get(), TailFin.Get(), Turret.Get(), Barrel.Get() })
 	{
 		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	}
@@ -79,21 +118,44 @@ APDVehicle::APDVehicle()
 	ChaseCamera->SetRelativeRotation(FRotator(-16.f, 0.f, 0.f));
 	ChaseCamera->SetFieldOfView(85.f);
 	ChaseCamera->bUsePawnControlRotation = false;
+
+	EngineAudio = CreateDefaultSubobject<UAudioComponent>(TEXT("EngineAudio"));
+	EngineAudio->SetupAttachment(Root);
+	EngineAudio->SetRelativeLocation(FVector(0.f, 0.f, 80.f));
+	EngineAudio->SetAutoActivate(false);
 }
 
 void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 {
-	bFlying = bInFlying;
+	BuildVisuals(bInFlying ? 1 : 0, Paint);
+}
+
+void APDVehicle::InitializeTank(const FLinearColor& Paint)
+{
+	BuildVisuals(2, Paint);
+}
+
+void APDVehicle::BuildVisuals(int32 Kind, const FLinearColor& Paint)
+{
+	bFlying = (Kind == 1);
+	bTank = (Kind == 2);
+	bDestroyed = false;
+	VehicleMaxHealth = bFlying ? PDVehiclePlaneHealth : (bTank ? PDVehicleTankHealth : PDVehicleCarHealth);
+	VehicleHealth = VehicleMaxHealth;
 
 	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
 	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
 
-	for (UStaticMeshComponent* Part : { Body.Get(), Cabin.Get(), Wing.Get(), TailFin.Get() })
+	for (UStaticMeshComponent* Part : { Body.Get(), Cabin.Get(), Wing.Get(), TailFin.Get(), Turret.Get() })
 	{
-		if (Cube)
+		if (Cube && Part)
 		{
 			Part->SetStaticMesh(Cube);
 		}
+	}
+	if (Cylinder && Barrel)
+	{
+		Barrel->SetStaticMesh(Cylinder);
 	}
 	for (UStaticMeshComponent* Wheel : Wheels)
 	{
@@ -107,11 +169,12 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 	UMaterialInstanceDynamic* PaintMID = FPDFX::MakeBasicMID(this, Paint, 0.3f);
 	UMaterialInstanceDynamic* GlassMID = FPDFX::MakeBasicMID(this, FLinearColor(0.05f, 0.08f, 0.11f, 1.f), 0.12f);
 	UMaterialInstanceDynamic* WheelMID = FPDFX::MakeBasicMID(this, Dark, 0.85f);
+	MIDs.Reset();
 	if (PaintMID) { MIDs.Add(PaintMID); }
 	if (GlassMID) { MIDs.Add(GlassMID); }
 	if (WheelMID) { MIDs.Add(WheelMID); }
 
-	if (!bFlying)
+	if (Kind == 0)
 	{
 		// Car / truck: body 420 x 190 x 75 cm, cabin on top, 4 wheels (62 cm diameter).
 		Body->SetRelativeLocation(FVector(0.f, 0.f, 55.f));
@@ -120,6 +183,8 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 		Cabin->SetRelativeScale3D(FVector(2.0f, 1.62f, 0.58f));
 		Wing->SetVisibility(false);
 		TailFin->SetVisibility(false);
+		Turret->SetVisibility(false);
+		Barrel->SetVisibility(false);
 		const FVector WheelPos[4] = { FVector(135.f, -93.f, 31.f), FVector(135.f, 93.f, 31.f), FVector(-135.f, -93.f, 31.f), FVector(-135.f, 93.f, 31.f) };
 		for (int32 Index = 0; Index < Wheels.Num(); ++Index)
 		{
@@ -133,7 +198,7 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 		ChaseCamera->SetRelativeLocation(FVector(-720.f, 0.f, 330.f));
 		ChaseCamera->SetRelativeRotation(FRotator(-16.f, 0.f, 0.f));
 	}
-	else
+	else if (Kind == 1)
 	{
 		// Light plane: fuselage 520 x 110 x 70 cm, 7.5 m wing, tail fin.
 		Body->SetRelativeLocation(FVector(0.f, 0.f, 0.f));
@@ -146,6 +211,8 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 		TailFin->SetVisibility(true);
 		TailFin->SetRelativeLocation(FVector(-230.f, 0.f, 70.f));
 		TailFin->SetRelativeScale3D(FVector(0.9f, 0.12f, 1.3f));
+		Turret->SetVisibility(false);
+		Barrel->SetVisibility(false);
 		for (UStaticMeshComponent* Wheel : Wheels)
 		{
 			Wheel->SetVisibility(false);
@@ -153,13 +220,49 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 		ChaseCamera->SetRelativeLocation(FVector(-900.f, 0.f, 260.f));
 		ChaseCamera->SetRelativeRotation(FRotator(-10.f, 0.f, 0.f));
 	}
+	else
+	{
+		// Tank: hull 500 x 240 x 95 cm, low cabin, turret and a 3.2 m cannon barrel forward (+X).
+		Body->SetRelativeLocation(FVector(0.f, 0.f, 75.f));
+		Body->SetRelativeScale3D(FVector(5.0f, 2.4f, 0.95f));
+		Cabin->SetRelativeLocation(FVector(-20.f, 0.f, 150.f));
+		Cabin->SetRelativeScale3D(FVector(2.0f, 1.9f, 0.55f));
+		Wing->SetVisibility(false);
+		TailFin->SetVisibility(false);
+		Turret->SetVisibility(true);
+		Turret->SetRelativeLocation(FVector(0.f, 0.f, 195.f));
+		Turret->SetRelativeScale3D(FVector(1.7f, 1.7f, 0.62f));
+		Barrel->SetVisibility(true);
+		Barrel->SetRelativeLocation(FVector(190.f, 0.f, 205.f));
+		Barrel->SetRelativeRotation(FRotator(90.f, 0.f, 0.f));
+		Barrel->SetRelativeScale3D(FVector(0.28f, 0.28f, 3.2f));
+		if (WheelMID) { Barrel->SetMaterial(0, WheelMID); }
+		const FVector WheelPos[4] = { FVector(170.f, -112.f, 38.f), FVector(170.f, 112.f, 38.f), FVector(-170.f, -112.f, 38.f), FVector(-170.f, 112.f, 38.f) };
+		for (int32 Index = 0; Index < Wheels.Num(); ++Index)
+		{
+			UStaticMeshComponent* Wheel = Wheels[Index];
+			Wheel->SetVisibility(true);
+			Wheel->SetRelativeLocation(WheelPos[Index]);
+			Wheel->SetRelativeRotation(FRotator(0.f, 0.f, 90.f));
+			Wheel->SetRelativeScale3D(FVector(0.8f, 0.8f, 0.3f));
+			if (WheelMID) { Wheel->SetMaterial(0, WheelMID); }
+		}
+		ChaseCamera->SetRelativeLocation(FVector(-840.f, 0.f, 430.f));
+		ChaseCamera->SetRelativeRotation(FRotator(-17.f, 0.f, 0.f));
+	}
 
-	if (PaintMID) { Body->SetMaterial(0, PaintMID); Wing->SetMaterial(0, PaintMID); TailFin->SetMaterial(0, PaintMID); }
+	if (PaintMID)
+	{
+		Body->SetMaterial(0, PaintMID);
+		Wing->SetMaterial(0, PaintMID);
+		TailFin->SetMaterial(0, PaintMID);
+		Turret->SetMaterial(0, PaintMID);
+	}
 	if (GlassMID) { Cabin->SetMaterial(0, GlassMID); }
 
 	if (!bFlying)
 	{
-		// Drop the parked car onto the road right away, so it does not float until the first drive input.
+		// Drop the parked vehicle onto the road right away, so it does not float until the first drive input.
 		if (UWorld* World = GetWorld())
 		{
 			FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleSpawn), false, this);
@@ -173,6 +276,64 @@ void APDVehicle::InitializeVehicle(bool bInFlying, const FLinearColor& Paint)
 			}
 		}
 	}
+
+	InitEngineAudio();
+}
+
+void APDVehicle::InitEngineAudio()
+{
+	if (!EngineAudio)
+	{
+		return;
+	}
+	const TCHAR* SoundPath = bFlying
+		? TEXT("/Game/PD/Audio/SW_PlaneEngine.SW_PlaneEngine")
+		: TEXT("/Game/PD/Audio/SW_CarEngine.SW_CarEngine");
+	USoundWave* Wave = LoadObject<USoundWave>(nullptr, SoundPath);
+	if (Wave == nullptr)
+	{
+		UE_LOG(LogPD, Verbose, TEXT("PDVehicle: engine sound %s missing, vehicle stays silent."), SoundPath);
+		return;
+	}
+	Wave->bLooping = true;
+	EngineAudio->SetSound(Wave);
+	EngineAudio->SetVolumeMultiplier(0.25f);
+	EngineAudio->SetPitchMultiplier(0.8f);
+}
+
+void APDVehicle::StartEngineAudio()
+{
+	if (bDestroyed || !EngineAudio || EngineAudio->Sound == nullptr)
+	{
+		return;
+	}
+	if (!bEngineStarted)
+	{
+		EngineAudio->Play();
+		bEngineStarted = true;
+	}
+}
+
+void APDVehicle::StopEngineAudio()
+{
+	if (EngineAudio && bEngineStarted)
+	{
+		EngineAudio->Stop();
+		bEngineStarted = false;
+	}
+}
+
+void APDVehicle::UpdateEngineAudio()
+{
+	if (!EngineAudio || !bEngineStarted)
+	{
+		return;
+	}
+	const float SpeedAlpha = bFlying
+		? FMath::Clamp(CurrentSpeed / FlyMaxSpeed, 0.f, 1.f)
+		: FMath::Clamp(FMath::Abs(CurrentSpeed) / GroundMaxSpeed, 0.f, 1.f);
+	EngineAudio->SetVolumeMultiplier(FMath::Lerp(0.25f, 0.65f, SpeedAlpha));
+	EngineAudio->SetPitchMultiplier(FMath::Lerp(0.75f, 1.7f, SpeedAlpha));
 }
 
 bool APDVehicle::TryEnterNearest(APDCharacter* Character, APlayerController* PC)
@@ -191,7 +352,7 @@ bool APDVehicle::TryEnterNearest(APDCharacter* Character, APlayerController* PC)
 	for (TActorIterator<APDVehicle> It(World); It; ++It)
 	{
 		APDVehicle* Vehicle = *It;
-		if (!IsValid(Vehicle))
+		if (!IsValid(Vehicle) || Vehicle->bDestroyed)
 		{
 			continue;
 		}
@@ -208,6 +369,7 @@ bool APDVehicle::TryEnterNearest(APDCharacter* Character, APlayerController* PC)
 	}
 	Best->SetDriverCharacter(Character);
 	Best->EnterWorldTime = World->GetTimeSeconds();
+	Best->StartEngineAudio();
 	// Hide the driver while driving: bots cannot shoot or kill the parked character.
 	Character->SetActorHiddenInGame(true);
 	Character->SetActorEnableCollision(false);
@@ -218,16 +380,33 @@ bool APDVehicle::TryEnterNearest(APDCharacter* Character, APlayerController* PC)
 
 void APDVehicle::ExitVehicle(APlayerController* PC)
 {
+	ExitVehicleInternal(PC, false);
+}
+
+void APDVehicle::ForceExitVehicle(APlayerController* PC)
+{
+	ExitVehicleInternal(PC, true);
+}
+
+void APDVehicle::UnPossessed()
+{
+	Super::UnPossessed();
+	StopEngineAudio();
+	DriverCharacter = nullptr;
+}
+
+void APDVehicle::ExitVehicleInternal(APlayerController* PC, bool bForce)
+{
 	if (PC == nullptr)
 	{
 		return;
 	}
 	UWorld* World = GetWorld();
 	APDCharacter* Character = DriverCharacter.Get();
-	CurrentSpeed = 0.f;
-	CurrentSteer = 0.f;
 	if (!IsValid(Character) || World == nullptr)
 	{
+		DriverCharacter = nullptr;
+		StopEngineAudio();
 		return;
 	}
 
@@ -241,12 +420,14 @@ void APDVehicle::ExitVehicle(APlayerController* PC)
 	{
 		ExitGroundZ = GroundHit.ImpactPoint.Z;
 	}
-	if (bFlying && CarLocation.Z - ExitGroundZ > 300.f)
+	if (!bForce && bFlying && CarLocation.Z - ExitGroundZ > 300.f)
 	{
-		// Plane is too high to step out: stay in the air, the pilot must descend (or land) first.
+		// Plane is too high to step out: stay in the air, the pilot must descend (or land) first. Keep the airspeed.
 		UE_LOG(LogPD, Verbose, TEXT("PDVehicle: %s exit refused, %.0f cm above ground."), *GetName(), CarLocation.Z - ExitGroundZ);
 		return;
 	}
+	CurrentSpeed = 0.f;
+	CurrentSteer = 0.f;
 
 	// Try right, left, then behind the vehicle; use the first spot where the character capsule fits.
 	float Radius = 34.f;
@@ -270,13 +451,240 @@ void APDVehicle::ExitVehicle(APlayerController* PC)
 	Character->SetActorEnableCollision(true);
 	Character->SetActorLocation(ExitLocation, false, nullptr, ETeleportType::TeleportPhysics);
 	PC->Possess(Character);
+	DriverCharacter = nullptr;
+	StopEngineAudio();
 	UE_LOG(LogPD, Log, TEXT("PDVehicle: %s exited at (%.0f,%.0f,%.0f)."), *GetName(), ExitLocation.X, ExitLocation.Y, ExitLocation.Z);
+}
+
+float APDVehicle::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
+{
+	if (bDestroyed || DamageAmount <= 0.f)
+	{
+		return 0.f;
+	}
+	FVector HitPoint = GetActorLocation();
+	FVector ShotDir = FVector::ZeroVector;
+	if (DamageEvent.GetTypeID() == FPointDamageEvent::ClassID)
+	{
+		const FPointDamageEvent& PointEvent = static_cast<const FPointDamageEvent&>(DamageEvent);
+		HitPoint = PointEvent.HitInfo.ImpactPoint;
+		ShotDir = PointEvent.ShotDirection;
+	}
+	ApplyVehicleDamage(DamageAmount, HitPoint, ShotDir);
+	return DamageAmount;
+}
+
+void APDVehicle::ApplyVehicleDamage(float Damage, const FVector& HitPoint, const FVector& ShotDir)
+{
+	if (bDestroyed || Damage <= 0.f || bTestInput)
+	{
+		return;
+	}
+	VehicleHealth -= Damage;
+	UE_LOG(LogPD, Verbose, TEXT("PDVehicle: %s took %.0f damage (health %.0f/%.0f)."), *GetName(), Damage, FMath::Max(0.f, VehicleHealth), VehicleMaxHealth);
+	if (VehicleHealth <= 0.f)
+	{
+		DestroyVehicle();
+	}
+}
+
+void APDVehicle::DamageBot(APDCharacter* Bot, float Damage, const FVector& HitPoint)
+{
+	if (!IsValid(Bot) || Bot->IsPlayerControlled() || Bot == DriverCharacter.Get())
+	{
+		return;
+	}
+	if (UPDHealthComponent* Health = Bot->FindComponentByClass<UPDHealthComponent>())
+	{
+		if (!Health->IsDead())
+		{
+			Health->ApplyDirectDamage(Damage, HitPoint, this);
+		}
+	}
+}
+
+void APDVehicle::HandleCrash(float Damage, AActor* HitActor)
+{
+	if (bDestroyed || Damage <= 0.f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	const double Now = World ? World->GetTimeSeconds() : 0.0;
+	if (Now - LastCrashTime < PDVehicleCrashCooldown)
+	{
+		return;
+	}
+	LastCrashTime = Now;
+	const float Applied = FMath::Max(5.f, Damage);
+	UE_LOG(LogPD, Log, TEXT("PDVehicle: crash %s into %s, %.0f damage."), *GetName(), HitActor ? *HitActor->GetName() : TEXT("ground"), Applied);
+	ApplyVehicleDamage(Applied, GetActorLocation(), FVector::ZeroVector);
+}
+
+void APDVehicle::CheckRunOver(const FVector& Forward)
+{
+	if (bDestroyed || bTestInput || FMath::Abs(CurrentSpeed) < PDVehicleRunOverSpeed)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	const FVector Front = GetActorLocation() + Forward * 200.f;
+	for (TActorIterator<APDCharacter> It(World); It; ++It)
+	{
+		APDCharacter* Bot = *It;
+		if (!IsValid(Bot) || Bot == DriverCharacter.Get() || Bot->IsPlayerControlled())
+		{
+			continue;
+		}
+		if (FVector::DistSquared2D(Bot->GetActorLocation(), Front) > FMath::Square(PDVehicleRunOverRadius))
+		{
+			continue;
+		}
+		if (double* LastTime = RunOverTimes.Find(TWeakObjectPtr<APDCharacter>(Bot)))
+		{
+			if (Now - *LastTime < PDVehicleRunOverCooldown)
+			{
+				continue;
+			}
+		}
+		if (RunOverTimes.Num() > 64)
+		{
+			RunOverTimes.Reset();
+		}
+		RunOverTimes.Add(TWeakObjectPtr<APDCharacter>(Bot), Now);
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: ran over %s at %.0f cm/s."), *Bot->GetName(), FMath::Abs(CurrentSpeed));
+		DamageBot(Bot, PDVehicleRunOverDamage, Bot->GetActorLocation());
+		CurrentSpeed *= 0.55f;
+		break;
+	}
+}
+
+void APDVehicle::FireTankCannon()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || bDestroyed)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Now - LastTankFireTime < PDVehicleTankCannonCooldown)
+	{
+		return;
+	}
+	LastTankFireTime = Now;
+	const FVector Forward = GetActorForwardVector();
+	const FVector Start = (Barrel ? Barrel->GetComponentLocation() : GetActorLocation() + FVector(0.f, 0.f, 200.f)) + Forward * 60.f;
+	const FVector End = Start + Forward * PDVehicleTankCannonRange;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(PDVehicleCannon), false, this);
+	if (APDCharacter* Driver = DriverCharacter.Get())
+	{
+		Params.AddIgnoredActor(Driver);
+	}
+	FHitResult Hit;
+	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, PDChannels::WeaponTrace, Params);
+	const FVector EndPoint = bHit ? Hit.ImpactPoint : End;
+	FPDFX::SpawnMuzzleFlash(World, Start, Forward, 3.f);
+	FPDFX::ShakeLocalPlayers(World, GetActorLocation(), 1500.f, 4.f);
+	FString HitName = TEXT("none");
+	if (bHit)
+	{
+		FPDFX::SpawnExplosion(World, EndPoint, 140.f, FLinearColor(1.f, 0.6f, 0.2f, 1.f));
+		if (APDCharacter* Bot = Cast<APDCharacter>(Hit.GetActor()))
+		{
+			HitName = Bot->GetName();
+			DamageBot(Bot, PDVehicleTankCannonDamage, Hit.ImpactPoint);
+		}
+		else if (Hit.GetActor() != nullptr)
+		{
+			HitName = Hit.GetActor()->GetName();
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDVehicle: tank fired hit=%s"), *HitName);
+}
+
+void APDVehicle::DestroyVehicle()
+{
+	if (bDestroyed)
+	{
+		return;
+	}
+	bDestroyed = true;
+	VehicleHealth = 0.f;
+	CurrentSpeed = 0.f;
+	CurrentSteer = 0.f;
+	UWorld* World = GetWorld();
+
+	// Put the driver on the ground before the vehicle turns into a wreck.
+	if (APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		if (IsValid(DriverCharacter.Get()))
+		{
+			// Force: a plane shot down in the air must not trap the pilot in the wreck.
+			ForceExitVehicle(PC);
+		}
+	}
+	DriverCharacter = nullptr;
+	StopEngineAudio();
+
+	if (World != nullptr)
+	{
+		const FVector Loc = GetActorLocation();
+		FPDFX::SpawnExplosion(World, Loc + FVector(0.f, 0.f, 40.f), 420.f, FLinearColor(1.f, 0.5f, 0.14f, 1.f));
+		FPDFX::SpawnDebris(World, Loc, FVector::UpVector, 260.f, 8, 20.f);
+		FPDFX::ShakeLocalPlayers(World, Loc, 1200.f, 6.f);
+		for (TActorIterator<APDCharacter> It(World); It; ++It)
+		{
+			APDCharacter* Bot = *It;
+			if (!IsValid(Bot) || Bot->IsPlayerControlled())
+			{
+				continue;
+			}
+			if (FVector::DistSquared(Bot->GetActorLocation(), Loc) > FMath::Square(PDVehicleBlastRadius))
+			{
+				continue;
+			}
+			DamageBot(Bot, PDVehicleBlastDamage, Loc);
+		}
+		if (UMaterialInstanceDynamic* WreckMID = FPDFX::MakeBasicMID(this, FLinearColor(0.02f, 0.02f, 0.022f, 1.f), 0.92f))
+		{
+			MIDs.Add(WreckMID);
+			for (UStaticMeshComponent* Part : { Body.Get(), Cabin.Get(), Wing.Get(), TailFin.Get(), Turret.Get(), Barrel.Get() })
+			{
+				if (Part)
+				{
+					Part->SetMaterial(0, WreckMID);
+				}
+			}
+		}
+		for (UStaticMeshComponent* Wheel : Wheels)
+		{
+			if (Wheel)
+			{
+				Wheel->SetVisibility(false);
+			}
+		}
+		if (Body)
+		{
+			Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		}
+	}
+	SetActorTickEnabled(false);
+	UE_LOG(LogPD, Log, TEXT("PDVehicle: %s destroyed."), *GetName());
 }
 
 void APDVehicle::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (DeltaSeconds <= 0.f || GetController() == nullptr)
+	if (bDestroyed || DeltaSeconds <= 0.f)
+	{
+		return;
+	}
+	if (GetController() == nullptr)
 	{
 		return;
 	}
@@ -292,14 +700,28 @@ void APDVehicle::Tick(float DeltaSeconds)
 		return;
 	}
 	// Ignore the F press that entered the vehicle in this same frame.
-	if (PC->WasInputKeyJustPressed(EKeys::F) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
+	if (!bTestInput && PC->WasInputKeyJustPressed(EKeys::F) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
 	{
 		ExitVehicle(PC);
 		return;
 	}
+	if (bTank && !bTestInput && PC->WasInputKeyJustPressed(EKeys::LeftMouseButton))
+	{
+		FireTankCannon();
+		if (bDestroyed)
+		{
+			return;
+		}
+	}
 
-	const float Throttle = (PC->IsInputKeyDown(EKeys::W) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::S) ? 1.f : 0.f);
-	const float Steer = (PC->IsInputKeyDown(EKeys::D) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::A) ? 1.f : 0.f);
+	const float Throttle = bTestInput
+		? TestThrottle
+		: ((PC->IsInputKeyDown(EKeys::W) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::S) ? 1.f : 0.f));
+	const float Steer = bTestInput
+		? TestSteer
+		: ((PC->IsInputKeyDown(EKeys::D) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::A) ? 1.f : 0.f));
+	const bool bClimbInput = bTestInput ? bTestClimb : PC->IsInputKeyDown(EKeys::SpaceBar);
+	const bool bDescendInput = bTestInput ? bTestDescend : PC->IsInputKeyDown(EKeys::LeftControl);
 
 	CurrentSteer = FMath::FInterpTo(CurrentSteer, Steer, DeltaSeconds, 6.f);
 	const FVector Location = GetActorLocation();
@@ -332,7 +754,25 @@ void APDVehicle::Tick(float DeltaSeconds)
 		const FVector ProbeStart = Location + FVector(0.f, 0.f, 45.f);
 		if (FMath::Abs(CurrentSpeed) > 1.f && World->LineTraceSingleByChannel(Hit, ProbeStart, ProbeStart + Step.GetSafeNormal() * (Step.Size() + 90.f), PDChannels::WeaponTrace, Params))
 		{
+			const float ImpactSpeed = FMath::Abs(CurrentSpeed);
+			APDCharacter* HitChar = Cast<APDCharacter>(Hit.GetActor());
+			if (HitChar != nullptr && !HitChar->IsPlayerControlled() && HitChar != DriverCharacter.Get())
+			{
+				if (ImpactSpeed >= PDVehicleRunOverSpeed)
+				{
+					UE_LOG(LogPD, Log, TEXT("PDVehicle: ran over %s at %.0f cm/s."), *HitChar->GetName(), ImpactSpeed);
+					DamageBot(HitChar, PDVehicleRunOverDamage, Hit.ImpactPoint);
+				}
+			}
+			else if (ImpactSpeed > PDVehicleCrashSpeed && !bTestInput)
+			{
+				HandleCrash(ImpactSpeed * 0.05f, Hit.GetActor());
+			}
 			CurrentSpeed = 0.f;
+			if (bDestroyed)
+			{
+				return;
+			}
 		}
 		else
 		{
@@ -349,6 +789,11 @@ void APDVehicle::Tick(float DeltaSeconds)
 				NewLocation.Z = FMath::FInterpTo(NewLocation.Z, GroundZ, DeltaSeconds, 12.f);
 			}
 			SetActorLocationAndRotation(NewLocation, FRotator(0.f, NewYaw, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+		}
+		CheckRunOver(Forward);
+		if (bDestroyed)
+		{
+			return;
 		}
 	}
 	else
@@ -373,15 +818,27 @@ void APDVehicle::Tick(float DeltaSeconds)
 		CurrentRoll = FMath::FInterpTo(CurrentRoll, TargetRoll, DeltaSeconds, 3.f);
 
 		float NewZ = Location.Z;
-		if (PC->IsInputKeyDown(EKeys::SpaceBar))
+		if (bClimbInput)
 		{
 			NewZ += FlyClimbRate * DeltaSeconds;
 		}
-		if (PC->IsInputKeyDown(EKeys::LeftControl))
+		if (bDescendInput)
 		{
 			NewZ -= FlyClimbRate * DeltaSeconds;
 		}
 		NewZ = FMath::Clamp(NewZ, FlyMinZ, FlyMaxZ);
+
+		// Low fast flight scrapes the ground: light damage and a speed loss.
+		if (NewZ <= FlyMinZ + 1.f && CurrentSpeed > PDVehiclePlaneCrashSpeed && !bTestInput)
+		{
+			HandleCrash(40.f, nullptr);
+			if (bDestroyed)
+			{
+				return;
+			}
+			CurrentSpeed *= 0.4f;
+			NewZ = FlyMinZ + 60.f;
+		}
 
 		// Keep the plane inside the arena footprint and above the roofs.
 		const FVector Forward = FRotator(0.f, NewYaw, 0.f).Vector();
@@ -391,6 +848,300 @@ void APDVehicle::Tick(float DeltaSeconds)
 		NewLocation.Y = FMath::Clamp(NewLocation.Y, -4200.f, 4200.f);
 		SetActorLocationAndRotation(NewLocation, FRotator(CurrentPitch, NewYaw, CurrentRoll), false, nullptr, ETeleportType::TeleportPhysics);
 	}
+
+	UpdateEngineAudio();
+}
+
+bool APDVehicle::TickSelfTest(APDCharacter* Character, APlayerController* PC, float DeltaSeconds)
+{
+	static int32 Step = 0;
+	static float StepTime = 0.f;
+	static float SelfTestTimer = 0.f;
+	static TWeakObjectPtr<APDVehicle> TestCar;
+	static TWeakObjectPtr<APDVehicle> TestPlane;
+	static TWeakObjectPtr<APDCharacter> TestCharacter;
+	static FVector StepStart = FVector::ZeroVector;
+	static TWeakObjectPtr<UWorld> TestWorld;
+	static FVector TestLandLoc = FVector::ZeroVector;
+
+	auto Fail = [PC](const TCHAR* Reason) -> bool
+	{
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: SELFTEST FAIL: %s"), Reason);
+		// Never leave the player inside a test vehicle: the rest of the game and test hooks need the character.
+		if (PC != nullptr)
+		{
+			if (APDVehicle* Driven = Cast<APDVehicle>(PC->GetPawn()))
+			{
+				Driven->bTestInput = false;
+				Driven->TestThrottle = 0.f;
+				Driven->TestSteer = 0.f;
+				Driven->bTestClimb = false;
+				Driven->bTestDescend = false;
+				Driven->ExitVehicle(PC);
+			}
+		}
+		if (APDVehicle* Car = TestCar.Get())
+		{
+			Car->bTestInput = false;
+			Car->TestThrottle = 0.f;
+			Car->TestSteer = 0.f;
+		}
+		if (APDVehicle* Plane = TestPlane.Get())
+		{
+			Plane->bTestInput = false;
+			Plane->bTestClimb = false;
+			Plane->bTestDescend = false;
+		}
+		Step = 0;
+		StepTime = 0.f;
+		SelfTestTimer = 0.f;
+		TestCar = nullptr;
+		TestPlane = nullptr;
+		TestCharacter = nullptr;
+		return false;
+	};
+	auto GroundZ = [](UWorld* InWorld, const FVector& At, const AActor* Ignore) -> float
+	{
+		return PDVehicleTraceGroundZ(InWorld, At, Ignore);
+	};
+
+	UWorld* World = PC ? PC->GetWorld() : nullptr;
+	if (World == nullptr)
+	{
+		return Fail(TEXT("no player controller or world"));
+	}
+	if (Step != 0 && (!TestWorld.IsValid() || TestWorld.Get() != World))
+	{
+		// A new world (map reload) starts the test from the top.
+		Step = 0;
+		StepTime = 0.f;
+		SelfTestTimer = 0.f;
+		TestCar = nullptr;
+		TestPlane = nullptr;
+		TestCharacter = nullptr;
+	}
+	TestWorld = World;
+	SelfTestTimer += DeltaSeconds;
+	if (SelfTestTimer > 30.f)
+	{
+		return Fail(TEXT("timeout"));
+	}
+
+	if (Step == 0)
+	{
+		APDCharacter* PlayerChar = Character;
+		if (PlayerChar == nullptr)
+		{
+			PlayerChar = Cast<APDCharacter>(PC->GetPawn());
+		}
+		if (PlayerChar == nullptr)
+		{
+			for (TActorIterator<APDCharacter> It(World); It; ++It)
+			{
+				if (It->IsPlayerControlled())
+				{
+					PlayerChar = *It;
+					break;
+				}
+			}
+		}
+		if (PlayerChar == nullptr)
+		{
+			for (TActorIterator<APDCharacter> It(World); It; ++It)
+			{
+				if (It->GetController() == nullptr && It->IsHidden())
+				{
+					PlayerChar = *It;
+					break;
+				}
+			}
+		}
+		if (PlayerChar == nullptr)
+		{
+			return Fail(TEXT("no player character"));
+		}
+		TestCar = nullptr;
+		TestPlane = nullptr;
+		for (TActorIterator<APDVehicle> It(World); It; ++It)
+		{
+			APDVehicle* Vehicle = *It;
+			if (!IsValid(Vehicle) || Vehicle->bDestroyed || Vehicle->bTank)
+			{
+				continue;
+			}
+			if (Vehicle->bFlying)
+			{
+				if (!TestPlane.IsValid())
+				{
+					TestPlane = Vehicle;
+				}
+			}
+			else if (!TestCar.IsValid())
+			{
+				TestCar = Vehicle;
+			}
+		}
+		if (!TestCar.IsValid() || !TestPlane.IsValid())
+		{
+			return Fail(TEXT("car or plane missing"));
+		}
+		TestCharacter = PlayerChar;
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test start (car=%s plane=%s)."), *TestCar->GetName(), *TestPlane->GetName());
+
+		APDVehicle* Car = TestCar.Get();
+		const FVector CarLoc = Car->GetActorLocation();
+		PlayerChar->SetActorLocation(CarLoc - Car->GetActorRightVector() * 200.f + FVector(0.f, 0.f, 40.f), false, nullptr, ETeleportType::TeleportPhysics);
+		if (!TryEnterNearest(PlayerChar, PC) || PC->GetPawn() != Car)
+		{
+			return Fail(TEXT("could not enter the car"));
+		}
+		Car->bTestInput = true;
+		Car->TestThrottle = 0.f;
+		Car->TestSteer = 0.f;
+		StepStart = Car->GetActorLocation();
+		Step = 1;
+		StepTime = 0.f;
+		return true;
+	}
+
+	APDCharacter* PlayerChar = TestCharacter.Get();
+	if (!IsValid(PlayerChar))
+	{
+		return Fail(TEXT("player character lost"));
+	}
+
+	if (Step == 1)
+	{
+		APDVehicle* Car = TestCar.Get();
+		if (!IsValid(Car))
+		{
+			return Fail(TEXT("car lost"));
+		}
+		Car->TestThrottle = 1.f;
+		Car->TestSteer = 0.f;
+		StepTime += DeltaSeconds;
+		if (StepTime < 2.f)
+		{
+			return true;
+		}
+		const float Moved = FVector::Dist2D(Car->GetActorLocation(), StepStart);
+		Car->TestThrottle = 0.f;
+		if (Moved < 250.f)
+		{
+			if (PC->GetPawn() == Car)
+			{
+				Car->ExitVehicle(PC);
+			}
+			Car->bTestInput = false;
+			return Fail(TEXT("car did not drive far enough"));
+		}
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test car drove %.0f cm."), Moved);
+		Car->ExitVehicle(PC);
+		Car->bTestInput = false;
+		if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
+		{
+			return Fail(TEXT("car exit did not restore the character"));
+		}
+		Step = 2;
+		StepTime = 0.f;
+		return true;
+	}
+
+	APDVehicle* Plane = TestPlane.Get();
+	if (!IsValid(Plane))
+	{
+		return Fail(TEXT("plane lost"));
+	}
+
+	if (Step == 2)
+	{
+		const FVector PlaneLoc = Plane->GetActorLocation();
+		PlayerChar->SetActorLocation(PlaneLoc - Plane->GetActorRightVector() * 200.f + FVector(0.f, 0.f, 40.f), false, nullptr, ETeleportType::TeleportPhysics);
+		if (!TryEnterNearest(PlayerChar, PC) || PC->GetPawn() != Plane)
+		{
+			return Fail(TEXT("could not enter the plane"));
+		}
+		Plane->bTestInput = true;
+		Plane->TestThrottle = 1.f;
+		Plane->TestSteer = 0.f;
+		Plane->bTestClimb = true;
+		Plane->bTestDescend = false;
+		StepStart = Plane->GetActorLocation();
+		Step = 3;
+		StepTime = 0.f;
+		return true;
+	}
+
+	if (Step == 3)
+	{
+		Plane->TestThrottle = 1.f;
+		Plane->TestSteer = 0.f;
+		Plane->bTestClimb = true;
+		Plane->bTestDescend = false;
+		StepTime += DeltaSeconds;
+		const FVector PlaneLoc = Plane->GetActorLocation();
+		const float Height = PlaneLoc.Z - GroundZ(World, PlaneLoc, Plane);
+		if (StepTime >= 1.5f && (Height >= 350.f || StepTime >= 4.f))
+		{
+			const float Rose = PlaneLoc.Z - StepStart.Z;
+			Plane->bTestClimb = false;
+			if (Rose < 100.f || Height <= 300.f)
+			{
+				Plane->bTestInput = false;
+				return Fail(TEXT("plane did not climb high enough"));
+			}
+			const APawn* BeforePawn = PC->GetPawn();
+			Plane->ExitVehicle(PC);
+			if (PC->GetPawn() != BeforePawn || PC->GetPawn() != Plane)
+			{
+				Plane->bTestInput = false;
+				return Fail(TEXT("high plane exit was not refused"));
+			}
+			UE_LOG(LogPD, Log, TEXT("PDVehicle: self-test high exit refused at %.0f cm above ground."), Height);
+			// Bring the plane down near the ground, then exit normally.
+			FVector LandLoc = PlaneLoc;
+			LandLoc.Z = FMath::Max(FlyMinZ, GroundZ(World, PlaneLoc, Plane) + 120.f);
+			TestLandLoc = LandLoc;
+			Plane->SetActorLocation(LandLoc, false, nullptr, ETeleportType::TeleportPhysics);
+			Plane->CurrentSpeed = 0.f;
+			Plane->TestThrottle = 0.f;
+			Plane->bTestDescend = true;
+			Step = 4;
+			StepTime = 0.f;
+		}
+		return true;
+	}
+
+	if (Step == 4)
+	{
+		Plane->TestThrottle = 0.f;
+		Plane->bTestDescend = true;
+		StepTime += DeltaSeconds;
+		if (StepTime < 0.4f)
+		{
+			return true;
+		}
+		Plane->bTestDescend = false;
+		// The plane glides forward with throttle 0, so put it back over the same low ground spot before exiting.
+		Plane->CurrentSpeed = 0.f;
+		Plane->SetActorLocation(TestLandLoc, false, nullptr, ETeleportType::TeleportPhysics);
+		Plane->bTestInput = false;
+		Plane->ExitVehicle(PC);
+		if (PC->GetPawn() != PlayerChar || PlayerChar->IsHidden())
+		{
+			return Fail(TEXT("plane exit did not restore the character"));
+		}
+		UE_LOG(LogPD, Log, TEXT("PDVehicle: SELFTEST PASS"));
+		Step = 0;
+		StepTime = 0.f;
+		SelfTestTimer = 0.f;
+		TestCar = nullptr;
+		TestPlane = nullptr;
+		TestCharacter = nullptr;
+		return false;
+	}
+
+	return Fail(TEXT("bad state"));
 }
 
 void APDVehicle::SetDriverCharacter(APDCharacter* InCharacter)

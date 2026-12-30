@@ -11,12 +11,21 @@ class UPDWeaponComponent;
 class UPDHealthComponent;
 class UPDEquipmentComponent;
 
+/** One recent hit for the directional damage arcs (plain C++ data, not reflected). */
+struct FPDDamageArc
+{
+	/** World time (seconds) when the hit arrived. */
+	double TriggerTime = 0.0;
+	/** Yaw of the attacker relative to the camera view: 0 = straight ahead, +90 = right. */
+	float RelativeYaw = 0.f;
+};
+
 /**
  * C++ base class for the in-game HUD Widget Blueprint.
  *
  * Data flows from gameplay delegates into BlueprintImplementableEvents and into a native HUD
  * drawn by NativePaint (crosshair with spread, hit marker, health bar, ammo counter, reload,
- * kill counter, MOAB cooldown and death text). The native HUD works on an empty Widget Blueprint;
+ * kill counter, MOAB cooldown, developer-mode badge and death text). The native HUD works on an empty Widget Blueprint;
  * NativeTick is not overridden: a light 0.25 s timer repaints the kill / cooldown readout.
  * Bind with BindToCharacter (the PlayerController calls it).
  */
@@ -37,6 +46,9 @@ public:
 	/** Returns the bound character, or nullptr. */
 	UFUNCTION(BlueprintPure, Category = "PD|HUD")
 	APDCharacter* GetBoundCharacter() const;
+
+	/** Forces one HUD repaint (used by the pause menu, whose world timers are stopped while paused). */
+	void RequestRepaint();
 
 	// ---- Blueprint events (implement in Widget Blueprint; no tick) ----
 
@@ -114,8 +126,11 @@ private:
 	/** Clears the hit marker after its short display time. */
 	void ClearHitMarker();
 
-	/** 0.25 s refresh tick: repaints the HUD so the MOAB cooldown seconds count down. */
+	/** 0.25 s refresh tick: repaints only when a time-dependent value (kills, timer, MOAB seconds, flash) changed. */
 	void RefreshTimedHUD();
+
+	/** 0.05 s arc tick while a damage arc is visible: drops expired arcs and repaints. */
+	void UpdateDamageArcs();
 
 	/** Adds dynamic delegate bindings to the cached weak component pointers. */
 	void BindDelegates();
@@ -147,6 +162,16 @@ private:
 	/** Short weapon-switch flash text (drawn bottom-centre until HUDWeaponFlashUntil world time). */
 	FString HUDWeaponFlashText;
 	double HUDWeaponFlashUntil = 0.0;
+
+	/** Recent hits shown as red directional arcs around the crosshair (max 4). */
+	TArray<FPDDamageArc> DamageArcs;
+
+	/** Fast timer that runs only while at least one damage arc is alive. */
+	FTimerHandle DamageArcTimerHandle;
+
+	/** Last signature of time-dependent HUD values; a repaint happens only when it changes. */
+	FString LastRefreshSignature;
+	bool bHasRefreshSignature = false;
 
 	/** One-shot timer that removes the hit marker. */
 	FTimerHandle HitMarkerTimerHandle;

@@ -57,9 +57,21 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
 	void SelectWeaponSlot(int32 SlotIndex);
 
+	/** Equips the weapon with the given id (for example GL_PD_M32). Returns true when that weapon exists and is now equipped. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
+	bool SelectWeaponById(FName WeaponId);
+
 	/** Refills the reserve ammo of every weapon to its configured value (kill reward). */
 	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
 	void RefillAllAmmo();
+
+	/** Developer mode: while true shots do not consume ammo and reloading is skipped. Enabling refills every magazine. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
+	void SetInfiniteAmmo(bool bNewInfinite);
+
+	/** True while shots do not consume ammo (developer mode). */
+	UFUNCTION(BlueprintPure, Category = "PD|Weapons")
+	bool IsInfiniteAmmo() const;
 
 	UFUNCTION(BlueprintCallable, Category = "PD|Weapons")
 	void SetHolstered(bool bInHolstered);
@@ -218,6 +230,7 @@ private:
 
 	int32 CurrentWeaponIndex = 0;
 	bool bTriggerHeld = false;
+	bool bInfiniteAmmo = false;
 	bool bAiming = false;
 	bool bHolstered = false;
 	bool bIsReloading = false;

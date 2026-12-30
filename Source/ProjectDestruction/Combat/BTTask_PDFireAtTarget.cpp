@@ -53,6 +53,19 @@ EBTNodeResult::Type UBTTask_PDFireAtTarget::ExecuteTask(UBehaviorTreeComponent& 
 		return EBTNodeResult::Failed;
 	}
 
+	// Pick up the current difficulty and match state at the start of every burst, so a pause-menu
+	// difficulty change applies without a respawn.
+	APDBotAIController* BotAI = Cast<APDBotAIController>(AIController);
+	if (BotAI != nullptr)
+	{
+		BotAI->RefreshDifficulty();
+		if (BotAI->IsMatchEnded())
+		{
+			// Match is over: hold fire and go straight to the pause node.
+			return EBTNodeResult::Succeeded;
+		}
+	}
+
 	Memory->ShotsRemaining = FMath::Max(BurstShots, 1);
 	// Realistic reaction time: the bot needs a moment before the first shot of this burst.
 	const float SafeDelay = FMath::Max(ReactionDelay, 0.f);
@@ -67,6 +80,15 @@ void UBTTask_PDFireAtTarget::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* 
 	FPDFireAtTargetMemory* Memory = CastInstanceNodeMemory<FPDFireAtTargetMemory>(NodeMemory);
 	if (Memory == nullptr || Memory->ShotsRemaining <= 0)
 	{
+		FinishLatentTask(OwnerComp, EBTNodeResult::Succeeded);
+		return;
+	}
+
+	// Match ended mid-burst (or while reacting): stop firing at once.
+	const APDBotAIController* BotAI = Cast<APDBotAIController>(OwnerComp.GetAIOwner());
+	if (BotAI != nullptr && BotAI->IsMatchEnded())
+	{
+		Memory->ShotsRemaining = 0;
 		FinishLatentTask(OwnerComp, EBTNodeResult::Succeeded);
 		return;
 	}
@@ -166,6 +188,12 @@ EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent&
 	}
 
 	APDBotAIController* BotAI = Cast<APDBotAIController>(AIController);
+
+	// Match over: no new shots even if the task is already in flight.
+	if (BotAI != nullptr && BotAI->IsMatchEnded())
+	{
+		return EPDFireShotResult::Failed;
+	}
 
 	// Fire discipline: only a few bots may shoot at the same time (game thread only).
 	if (BotAI != nullptr && !BotAI->CanOpenFireNow(World->GetTimeSeconds()))

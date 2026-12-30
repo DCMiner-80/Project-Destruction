@@ -18,9 +18,73 @@ namespace
 	constexpr float CasingLifeSeconds = 4.5f;
 	constexpr int32 PoolMaxCasingActors = 48;
 
-	/** Per-world free list. Weak pointers: a pooled casing destroyed with the world just drops out. */
-	TArray<TWeakObjectPtr<APDShellCasing>> GCasingPool;
-	TWeakObjectPtr<UWorld> GCasingPoolWorld;
+	/** Free casings of one world. Weak pointers: a pooled casing destroyed with the world just drops out. */
+	struct FPDCasingPoolEntry
+	{
+		TWeakObjectPtr<UWorld> World;
+		TArray<TWeakObjectPtr<APDShellCasing>> Free;
+	};
+
+	/** One pool per world (PIE plus game, or map reload) so a world change never mixes stale casings. */
+	TArray<FPDCasingPoolEntry> GCasingPools;
+
+	/** Last loaded engine cylinder; weak so an unloaded mesh is simply loaded again. */
+	TWeakObjectPtr<UStaticMesh> GCasingMesh;
+
+	/** Drops pools of dead worlds and dead casings. Called only on acquire / release / EndPlay, never per tick. */
+	void PruneCasingPools()
+	{
+		for (int32 PoolIndex = GCasingPools.Num() - 1; PoolIndex >= 0; --PoolIndex)
+		{
+			FPDCasingPoolEntry& Entry = GCasingPools[PoolIndex];
+			if (!Entry.World.IsValid())
+			{
+				GCasingPools.RemoveAtSwap(PoolIndex, 1, EAllowShrinking::No);
+				continue;
+			}
+			for (int32 Index = Entry.Free.Num() - 1; Index >= 0; --Index)
+			{
+				APDShellCasing* Casing = Entry.Free[Index].Get();
+				if (!IsValid(Casing) || Casing->GetWorld() != Entry.World.Get())
+				{
+					Entry.Free.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+				}
+			}
+			if (Entry.Free.Num() == 0)
+			{
+				GCasingPools.RemoveAtSwap(PoolIndex, 1, EAllowShrinking::No);
+			}
+		}
+	}
+
+	/** Returns the pool entry of one world, or nullptr (find only). */
+	FPDCasingPoolEntry* FindCasingPool(const UWorld* World)
+	{
+		if (World == nullptr)
+		{
+			return nullptr;
+		}
+		for (FPDCasingPoolEntry& Entry : GCasingPools)
+		{
+			if (Entry.World.Get() == World)
+			{
+				return &Entry;
+			}
+		}
+		return nullptr;
+	}
+
+	/** Returns the pool entry of one world, creating it when missing. */
+	FPDCasingPoolEntry& FindOrAddCasingPool(UWorld* World)
+	{
+		if (FPDCasingPoolEntry* Existing = FindCasingPool(World))
+		{
+			return *Existing;
+		}
+		FPDCasingPoolEntry& Entry = GCasingPools.AddDefaulted_GetRef();
+		Entry.World = World;
+		return Entry;
+	}
 
 	FRandomStream MakeCasingStream(const FVector& Location)
 	{
@@ -53,13 +117,19 @@ void APDShellCasing::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		World->GetTimerManager().ClearTimer(LifeTimerHandle);
 	}
-	for (int32 Index = GCasingPool.Num() - 1; Index >= 0; --Index)
+	for (int32 PoolIndex = GCasingPools.Num() - 1; PoolIndex >= 0; --PoolIndex)
 	{
-		if (!GCasingPool[Index].IsValid() || GCasingPool[Index].Get() == this)
+		FPDCasingPoolEntry& Entry = GCasingPools[PoolIndex];
+		for (int32 Index = Entry.Free.Num() - 1; Index >= 0; --Index)
 		{
-			GCasingPool.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+			APDShellCasing* Casing = Entry.Free[Index].Get();
+			if (!IsValid(Casing) || Casing == this)
+			{
+				Entry.Free.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+			}
 		}
 	}
+	PruneCasingPools();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -69,20 +139,18 @@ APDShellCasing* APDShellCasing::Acquire(UWorld* World, const FVector& Location, 
 	{
 		return nullptr;
 	}
-	if (GCasingPoolWorld.Get() != World)
-	{
-		GCasingPool.Reset();
-		GCasingPoolWorld = World;
-	}
+	PruneCasingPools();
+	FPDCasingPoolEntry* Pool = FindCasingPool(World);
 
 	APDShellCasing* Casing = nullptr;
-	while (GCasingPool.Num() > 0)
+	while (Pool != nullptr && Pool->Free.Num() > 0)
 	{
-		const TWeakObjectPtr<APDShellCasing> Candidate = GCasingPool[GCasingPool.Num() - 1];
-		GCasingPool.SetNum(GCasingPool.Num() - 1, EAllowShrinking::No);
-		if (Candidate.IsValid())
+		const TWeakObjectPtr<APDShellCasing> Candidate = Pool->Free[Pool->Free.Num() - 1];
+		Pool->Free.SetNum(Pool->Free.Num() - 1, EAllowShrinking::No);
+		APDShellCasing* CandidateActor = Candidate.Get();
+		if (IsValid(CandidateActor) && CandidateActor->GetWorld() == World && CandidateActor->bInPool)
 		{
-			Casing = Candidate.Get();
+			Casing = CandidateActor;
 			break;
 		}
 	}
@@ -112,12 +180,15 @@ void APDShellCasing::Launch(const FVector& InVelocity, const FPDCasingParams& In
 	BounceCount = 0;
 	bSettled = false;
 
-	if (UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder")))
+	UStaticMesh* Cylinder = GCasingMesh.Get();
+	if (Cylinder == nullptr)
 	{
-		if (MeshComp->GetStaticMesh() != Cylinder)
-		{
-			MeshComp->SetStaticMesh(Cylinder);
-		}
+		Cylinder = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+		GCasingMesh = Cylinder;
+	}
+	if (Cylinder != nullptr && MeshComp->GetStaticMesh() != Cylinder)
+	{
+		MeshComp->SetStaticMesh(Cylinder);
 	}
 	// Engine cylinder is 100 cm tall along local Z.
 	MeshComp->SetRelativeScale3D(FVector(Radius * 2.f / 100.f, Radius * 2.f / 100.f, Length / 100.f));
@@ -154,10 +225,12 @@ void APDShellCasing::ReleaseToPool()
 		return;
 	}
 	UWorld* World = GetWorld();
-	if (World != nullptr)
+	if (World == nullptr)
 	{
-		World->GetTimerManager().ClearTimer(LifeTimerHandle);
+		Destroy();
+		return;
 	}
+	World->GetTimerManager().ClearTimer(LifeTimerHandle);
 	bInPool = true;
 	bSettled = false;
 	Velocity = FVector::ZeroVector;
@@ -165,14 +238,11 @@ void APDShellCasing::ReleaseToPool()
 	SetActorTickEnabled(false);
 	SetActorHiddenInGame(true);
 
-	if (GCasingPoolWorld.Get() != World)
+	PruneCasingPools();
+	FPDCasingPoolEntry& Pool = FindOrAddCasingPool(World);
+	if (Pool.Free.Num() < PoolMaxCasingActors)
 	{
-		GCasingPool.Reset();
-		GCasingPoolWorld = World;
-	}
-	if (GCasingPool.Num() < PoolMaxCasingActors)
-	{
-		GCasingPool.Add(this);
+		Pool.Free.Add(this);
 	}
 	else
 	{

@@ -10,6 +10,23 @@ class AController;
 class APlayerController;
 class APDCharacter;
 
+/** Bot difficulty preset. APDBotAIController scales reaction time, aim spread and damage from it. */
+UENUM(BlueprintType)
+enum class EPDDifficulty : uint8
+{
+	Easy = 0,
+	Normal = 1,
+	Hard = 2
+};
+
+/** Match state. Playing runs the clock and bot respawns; Ended freezes the clock and shows the end screen. */
+UENUM(BlueprintType)
+enum class EPDMatchPhase : uint8
+{
+	Playing,
+	Ended
+};
+
 /** One bot owned by the game mode: spawn transform, archetype and live pawn (for respawn waves). Plain C++ data. */
 struct FPDBotSlot
 {
@@ -31,7 +48,24 @@ struct FPDBotSlot
  * the player gets a kill, full reserve ammo, and the slot respawns at the same transform after
  * BotRespawnDelay seconds with the same archetype (index % 4: Rifle, SMG, LMG, Sniper).
  *
- * Tick is always on: it runs the 5-second perf report and the optional ?WeaponsTest=1 hook.
+ * Match loop: the match runs until PlayerKills reaches MatchKillTarget (default 20, ?Kills=N).
+ * Then the phase becomes Ended, bot respawn timers are cleared and the run is saved to UPDGameSave
+ * (best kills, best time, total kills, matches played). RestartMatch starts a fresh match with
+ * RequestedBotCount bots and new vehicles.
+ *
+ * Settings: difficulty, requested bot count and developer mode are loaded from
+ * GameUserSettings.ini [PD.Game] in InitGame; URL options ?Difficulty=0|1|2, ?Bots=N and
+ * ?DevMode=1 override them for one run only.
+ *
+ * Developer mode (pause menu row): unlimited ammo and equipment charges for the player, the
+ * player cannot die (health component invulnerable) and starts with the M32 Grenade Launcher
+ * (weapon id GL_PD_M32). Bots are not affected. The setting is saved and applied to every player
+ * pawn by APDPlayerController::CreateAndBindHUD.
+ *
+ * Bot look: every spawned bot gets the procedural skull-cyborg body (PDBotAppearance::Attach).
+ *
+ * Tick is always on: it runs the match clock, the 5-second perf report and the test hooks
+ * (?WeaponsTest=1, ?VehicleTest=1, ?DevTest=1, ?BotShowcase=1).
  */
 UCLASS()
 class PROJECTDESTRUCTION_API APDGameMode : public AGameModeBase
@@ -68,9 +102,79 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|Game")
 	float GetMOABCooldownRemaining() const;
 
-	/** Number of bots killed by the player this session. */
+	/** Number of bots killed by the player this match. */
 	UFUNCTION(BlueprintPure, Category = "PD|Game")
 	int32 GetPlayerKills() const { return PlayerKills; }
+
+	// ---- Match loop ----
+
+	/** Current match phase (Playing or Ended). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	EPDMatchPhase GetMatchPhase() const { return MatchPhase; }
+
+	/** Number of player kills needed to finish the match. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchKillTarget() const { return MatchKillTarget; }
+
+	/** Seconds since the match started; frozen when the match ends. */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetMatchElapsedSeconds() const { return MatchElapsedSeconds; }
+
+	/** Seconds the last finished match took (0 before the first match ends). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetLastMatchTimeSeconds() const { return LastMatchTimeSeconds; }
+
+	/** Ends the current match, then starts a fresh one: new bots, new vehicles, reset clock and kills. Spawns a new player pawn if the player is dead or missing. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Match")
+	void RestartMatch();
+
+	// ---- Saved stats (UPDGameSave) ----
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetBestKills() const { return BestKills; }
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	float GetBestTimeSeconds() const { return BestTimeSeconds; }
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetTotalKills() const { return TotalKills; }
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	int32 GetMatchesPlayed() const { return MatchesPlayed; }
+
+	/** True when the last finished match set a new best (kills or time). */
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	bool WasNewBest() const { return bNewBest; }
+
+	// ---- Settings ----
+
+	UFUNCTION(BlueprintPure, Category = "PD|Settings")
+	EPDDifficulty GetDifficulty() const { return Difficulty; }
+
+	/** Sets bot difficulty, saves it to GameUserSettings.ini [PD.Game] Difficulty and logs it. Bots read it at their next burst. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
+	void SetDifficulty(EPDDifficulty NewDifficulty);
+
+	UFUNCTION(BlueprintPure, Category = "PD|Settings")
+	int32 GetRequestedBotCount() const { return RequestedBotCount; }
+
+	/** Sets the bot count used by the next match or restart (1..8), saves it to GameUserSettings.ini [PD.Game] BotCount and logs it. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
+	void SetRequestedBotCount(int32 NewCount);
+
+	// ---- Developer mode ----
+
+	/** True when Developer Mode is on: unlimited ammo and equipment, no death and the M32 Grenade Launcher as start weapon. */
+	UFUNCTION(BlueprintPure, Category = "PD|Settings")
+	bool IsDeveloperMode() const { return bDeveloperMode; }
+
+	/** Turns Developer Mode on or off, saves it to GameUserSettings.ini [PD.Game] DeveloperMode, applies it to the current player and logs it. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
+	void SetDeveloperMode(bool bNewEnabled);
+
+	/** Applies the current Developer Mode to the player character (invulnerable, infinite ammo, infinite equipment charges). When on: heals and equips the M32 Grenade Launcher (infinite ammo fills every magazine and reserve). While driving it applies to the hidden driver character. Safe with no player. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
+	void ApplyDeveloperModeToPlayer();
 
 	/** Cooldown between two MOAB air-support calls in seconds. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
@@ -79,6 +183,10 @@ public:
 	/** Seconds after a bot dies until its slot respawns at the same transform with the same archetype. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
 	float BotRespawnDelay = 8.f;
+
+	/** Player kills needed to finish the match. Map URL option ?Kills=N overrides it for one run. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Match", meta = (ClampMin = "1", ClampMax = "999"))
+	int32 MatchKillTarget = 20;
 
 	/** Map URL option ?MOAB=<seconds>: calls a MOAB on the player that many seconds after StartPlay (0 = off). Test hook. */
 	float MOABTestDelay = 0.f;
@@ -91,6 +199,18 @@ public:
 
 	/** Map URL option ?StickyTest=1: throws a sticky mine at the first bot 4 s after StartPlay. Test hook. */
 	bool bStickyTestEnabled = false;
+
+	/** Map URL option ?KillTest=1: kills one bot for the player 2 s after StartPlay, to end a short match. Test hook. */
+	bool bKillTestEnabled = false;
+
+	/** Map URL option ?VehicleTest=1: runs APDVehicle::TickSelfTest once after StartPlay. Test hook. */
+	bool bVehicleTestEnabled = false;
+
+	/** Map URL option ?DevTest=1: runs the developer mode self-test (M32 equipped, damage ignored, ammo held, off restores normal). Test hook. */
+	bool bDevTestEnabled = false;
+
+	/** Map URL option ?BotShowcase=1: spawns a lineup of showcase bots in front of the player and saves two screenshots. Test hook. */
+	bool bBotShowcaseEnabled = false;
 
 	/** Bot pawn class (Blueprint subclass of APDCharacter with a mesh and bot tuning). */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game")
@@ -123,18 +243,17 @@ private:
 	/** Parallel to SpawnedBots; never shrinks while the map runs, so captured slot indices stay valid. */
 	TArray<FPDBotSlot> BotSlots;
 
-
 	/** Bot death callback. OnDeath passes only the killer, so all dead-and-uncounted slots are processed. */
 	UFUNCTION()
 	void HandleBotDied(AActor* Killer);
 
-	/** Counts dead bots (kill, ammo refill) and schedules one respawn timer per dead slot. */
+	/** Counts dead bots (kill, ammo refill) and schedules one respawn timer per dead slot while the match is Playing. */
 	void ProcessDeadBots();
 
 	/** Spawns one bot (deferred spawn, AI controller, greybox body, archetype, death binding). */
 	APDCharacter* SpawnBotAtTransform(const FTransform& SpawnTransform, int32 ArchetypeIndex);
 
-	/** Respawns the bot of one slot after its death timer expired. */
+	/** Respawns the bot of one slot after its death timer expired. Does nothing after the match ended. */
 	void RespawnBotSlot(int32 SlotIndex);
 
 	/** ?StickyTest=1: throws one sticky mine with lead at the first alive bot. */
@@ -146,11 +265,70 @@ private:
 	/** ?WeaponsTest=1 state machine: selects every slot, fires a 0.18 s burst, moves on. */
 	void UpdateWeaponsTest(float DeltaSeconds);
 
+	/** ?VehicleTest=1: drives the scripted vehicle self-test after a 1 s delay. */
+	void UpdateVehicleTest(float DeltaSeconds);
+
+	/** Shared developer mode setter; bSave writes GameUserSettings.ini (URL options and the self-test pass false). */
+	void ApplyDeveloperModeSetting(bool bNewEnabled, bool bSave);
+
+	/** ?DevTest=1 state machine: enable (checks the M32 Grenade Launcher), take 500 damage, fire slot 0 for 1.6 s, disable, take 10 damage. Logs SELFTEST PASS or FAIL. */
+	void UpdateDevTest(float DeltaSeconds);
+
+	/** ?BotShowcase=1: spawns the showcase lineup, saves a lineup screenshot and a close-up screenshot. */
+	void UpdateBotShowcase(float DeltaSeconds);
+
+	/** Spawns one showcase bot per archetype in front of the player, facing it. No AI controller. Returns the count. */
+	int32 SpawnBotShowcase();
+
+	/** Finishes the match (Ended), clears bot respawn timers, updates and saves stats, logs the result. */
+	void EndMatch();
+
+	/** Loads BestKills / BestTimeSeconds / TotalKills / MatchesPlayed from the save slot. */
+	void LoadStats();
+
+	/** Writes the cached stats to the save slot "PDGameSave". */
+	void SaveStats() const;
+
 	/** World time of the last accepted MOAB request (-1000 = never). */
 	float LastMOABTime = -1000.f;
 
-	/** Bots killed by the player this session. */
+	/** Bots killed by the player this match. */
 	int32 PlayerKills = 0;
+
+	// Match state.
+	EPDMatchPhase MatchPhase = EPDMatchPhase::Playing;
+	float MatchElapsedSeconds = 0.f;
+	float LastMatchTimeSeconds = 0.f;
+	bool bNewBest = false;
+
+	// Settings (persisted in GameUserSettings.ini [PD.Game]).
+	EPDDifficulty Difficulty = EPDDifficulty::Normal;
+	int32 RequestedBotCount = 4;
+	bool bDeveloperMode = false;
+
+	// Cached save data (UPDGameSave).
+	int32 BestKills = 0;
+	float BestTimeSeconds = 0.f;
+	int32 TotalKills = 0;
+	int32 MatchesPlayed = 0;
+
+	// ?VehicleTest=1 state.
+	float VehicleTestTime = 0.f;
+	bool bVehicleTestDone = false;
+	TWeakObjectPtr<APDCharacter> VehicleTestCharacter;
+
+	// ?DevTest=1 state.
+	float DevTestTime = 0.f;
+	int32 DevTestPhase = 0;
+	int32 DevTestMagazine = 0;
+	bool bDevTestDamageBlocked = false;
+	bool bDevTestAmmoHeld = false;
+	bool bDevTestGrenadeLauncher = false;
+
+	// ?BotShowcase=1 state.
+	float BotShowcaseTime = 0.f;
+	int32 BotShowcasePhase = 0;
+	TArray<TWeakObjectPtr<APDCharacter>> ShowcaseBots;
 
 	// Perf window accumulators (reported every 5 s).
 	int32 PerfFrames = 0;

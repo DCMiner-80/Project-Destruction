@@ -187,6 +187,43 @@ def headshot_chime():
     return mix
 
 
+
+
+def periodic_noise(rng, t, count, f_lo, f_hi, decay=0.5):
+    """Noise-like sum of sine partials at multiples of 0.5 Hz: loops seamlessly over a 2 s window."""
+    out = np.zeros(len(t))
+    for _ in range(count):
+        f = max(0.5, 0.5 * np.round(rng.uniform(f_lo, f_hi) * 2.0))
+        out += rng.uniform(0.5, 1.0) * (f / f_hi) ** (-decay) * np.sin(2.0 * np.pi * f * t + rng.uniform(0.0, 2.0 * np.pi))
+    return out / (max(1, count) ** 0.5)
+
+
+def car_engine():
+    """Loopable car engine growl: 2.0 s, firing pulses and low rumble (seamless loop)."""
+    n = int(SR * 2.0)
+    t = t_axis(n)
+    rng = np.random.default_rng(71)
+    sig = np.zeros(n)
+    for f, amp, ph in [(25.0, 0.45, 0.2), (50.0, 1.0, 0.0), (100.0, 0.5, 0.7), (150.0, 0.3, 1.9), (200.0, 0.18, 2.6)]:
+        sig += amp * np.sin(2.0 * np.pi * f * t + ph)
+    sig *= 0.72 + 0.28 * np.sin(2.0 * np.pi * 12.5 * t)
+    rumble = periodic_noise(rng, t, 24, 30.0, 320.0)
+    return sig + rumble * 0.35
+
+
+def plane_engine():
+    """Loopable propeller buzz: 2.0 s, 90 Hz buzz with harmonics and air noise (seamless loop)."""
+    n = int(SR * 2.0)
+    t = t_axis(n)
+    rng = np.random.default_rng(83)
+    sig = np.zeros(n)
+    for f, amp, ph in [(45.0, 0.3, 0.4), (90.0, 0.8, 0.0), (135.0, 0.4, 1.1), (180.0, 0.35, 0.6), (360.0, 0.2, 2.0), (720.0, 0.1, 0.3)]:
+        sig += amp * np.sin(2.0 * np.pi * f * t + ph)
+    sig *= 0.7 + 0.3 * np.sin(2.0 * np.pi * 22.5 * t)
+    air = periodic_noise(rng, t, 30, 120.0, 900.0, 0.35)
+    return sig + air * 0.45
+
+
 SOUNDS = {
     'Gunfire': gunfire,
     'Reload': reload,
@@ -196,20 +233,23 @@ SOUNDS = {
     'Footstep': footstep,
     'Land': land,
     'HeadshotChime': headshot_chime,
+    'CarEngine': car_engine,
+    'PlaneEngine': plane_engine,
 }
 
 
-def finish(sig, peak=0.9):
-    """Remove DC, fade in/out, normalize to the target peak."""
+def finish(sig, peak=0.9, fade=True):
+    """Remove DC, fade in/out (skipped for seamless loops), normalize to the target peak."""
     sig = np.asarray(sig, dtype=np.float64)
     sig = sig - np.mean(sig)
     n = len(sig)
-    fi = min(n, int(SR * 0.0015))
-    fo = min(n, int(SR * 0.008))
-    if fi > 0:
-        sig[:fi] *= np.linspace(0.0, 1.0, fi)
-    if fo > 0:
-        sig[-fo:] *= np.linspace(1.0, 0.0, fo)
+    if fade:
+        fi = min(n, int(SR * 0.0015))
+        fo = min(n, int(SR * 0.008))
+        if fi > 0:
+            sig[:fi] *= np.linspace(0.0, 1.0, fi)
+        if fo > 0:
+            sig[-fo:] *= np.linspace(1.0, 0.0, fo)
     top = float(np.max(np.abs(sig)))
     if top > 0.0:
         sig *= peak / top
@@ -228,8 +268,10 @@ def write_wav(path, sig):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print('%-16s %8s %8s %8s' % ('sound', 'dur_s', 'peak', 'rms_dB'))
+    loop_names = ('CarEngine', 'PlaneEngine')
     for name, fn in SOUNDS.items():
-        sig = finish(fn())
+        # Loops must not fade to zero at the ends: a fade makes a click at the loop point.
+        sig = finish(fn(), fade=name not in loop_names)
         path = os.path.join(OUT_DIR, 'SW_%s.wav' % name)
         write_wav(path, sig)
         rms = float(np.sqrt(np.mean(sig * sig)))
