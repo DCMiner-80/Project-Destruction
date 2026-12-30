@@ -136,3 +136,7 @@ Add `-ExecCmds="slomo 0.25"` to slow time down to watch explosions.
 - The game uses a greybox / simple-shape art style: meshes and materials are generated in C++ from engine basic shapes and project textures.
 - Navigation uses a runtime dynamic navmesh; moving visual meshes call `SetCanEverAffectNavigation(false)` to keep pathfinding stable after destruction.
 - `knowledge.md` is the single source of truth for decisions, API contracts and verification rounds.
+
+## License
+
+This project uses the MIT License. See the [LICENSE](LICENSE) file for details.
