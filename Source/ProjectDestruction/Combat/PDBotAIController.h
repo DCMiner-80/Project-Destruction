@@ -47,20 +47,17 @@ public:
 	void StopDirectMove();
 
 	/**
-	 * Applies a combat profile to the runtime fire tasks (both the main and the fallback task):
-	 * 0 Rifle (12 dmg, 3 shots, 0.16 s, 5000), 1 SMG (8, 5, 0.09, 3800), 2 LMG (10, 6, 0.11, 5200),
-	 * 3 Sniper (30, 1, 0.6, 8000). Values are clamped to 0..3 by modulo.
+	 * Applies a realistic combat profile to the runtime fire tasks (both the main and the fallback task)
+	 * and to the bot's walk speed: 0 Rifle (8 dmg, 3 shots, 0.22 s, 3200, 250 cm/s),
+	 * 1 SMG (5, 4, 0.12, 1900, 310), 2 LMG (6, 5, 0.16, 3600, 230), 3 Sniper (16, 1, 1.0, 6000, 210).
+	 * Values are clamped to 0..3 by modulo.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "PD|AI")
 	void ConfigureArchetype(int32 InArchetypeIndex);
 
-	/** Random cone half-angle in degrees added to every bot shot (Sniper 0.4, all others 1.4). */
+	/** Random cone half-angle in degrees added to every bot shot (Sniper 0.6, Rifle 2.8, SMG 3.6, LMG 3.2). */
 	UFUNCTION(BlueprintPure, Category = "PD|AI")
 	float GetBotAimSpreadDegrees() const;
-
-	/** Active archetype index (0 Rifle, 1 SMG, 2 LMG, 3 Sniper). */
-	UFUNCTION(BlueprintPure, Category = "PD|AI")
-	int32 GetArchetypeIndex() const { return ArchetypeIndex; }
 
 	//~ Begin AAIController
 	virtual void BeginPlay() override;
@@ -68,6 +65,12 @@ public:
 	virtual void OnUnPossess() override;
 	virtual void Tick(float DeltaSeconds) override;
 	//~ End AAIController
+
+	/**
+	 * Fire discipline gate: returns true when this bot may fire now (fewer than 2 other bots fired in the last
+	 * 1.2 s in the same world) and records the shot. Game thread only.
+	 */
+	bool CanOpenFireNow(double Now);
 
 	/** Writes TargetActor and LastKnownLocation to the Blackboard. Pass null to clear the target. */
 	UFUNCTION(BlueprintCallable, Category = "PD|AI")
@@ -132,10 +135,14 @@ private:
 	int32 ArchetypeIndex = 0;
 
 	// Archetype profile numbers, stored here so they can be applied whenever the fire tasks exist.
-	float ArchetypeDamage = 12.f;
+	float ArchetypeDamage = 8.f;
 	int32 ArchetypeShots = 3;
-	float ArchetypeInterval = 0.16f;
-	float ArchetypeRange = 5000.f;
+	float ArchetypeInterval = 0.22f;
+	float ArchetypeRange = 3200.f;
+	float ArchetypeWalkSpeed = 250.f;
+
+	/** Writes ArchetypeWalkSpeed to the possessed character's movement component (when present). */
+	void ApplyArchetypeMovement();
 
 	/** Copies the stored archetype profile into FireTask and FallbackFireTask (when present). Returns the number of tasks updated. */
 	int32 ApplyArchetypeToTasks();

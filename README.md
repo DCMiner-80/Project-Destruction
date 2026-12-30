@@ -39,8 +39,11 @@ All gameplay code is in C++ (`Source/ProjectDestruction`); Blueprints are thin w
 | Frag grenade (lethal) | `G` |
 | Sticky mine (tactical) | `Q` |
 | Next weapon | Mouse wheel up |
-| Pick weapon slot | `1` `2` `3` `4` `5` `7` `8` `9` `0` (slot 6 has no digit key; `6` is the MOAB key) |
-| MOAB air support | `6` or `B` (30 s cooldown) |
+| Pick weapon slot | `1` `2` `3` `4` `5` `6` `7` `8` `9` `0` (slots 1 to 10) |
+| MOAB air support | `B` (30 s cooldown) |
+| Enter / exit car or plane | `F` near a vehicle |
+| Drive a car | `W`/`S` throttle and brake, `A`/`D` steer |
+| Fly a plane | `W`/`S` throttle, `A`/`D` turn, `Space` up, `Ctrl` down |
 
 Console commands (open the console with `~`): `PDSensitivity <0.1..5>` sets mouse sensitivity, `PDInvertY` toggles inverted look.
 Both are saved in `GameUserSettings.ini` under `[PD.Input]`.
@@ -49,12 +52,12 @@ Both are saved in `GameUserSettings.ini` under `[PD.Input]`.
 
 | Index | Name | Damage | Burst | Interval | Max range |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Rifle | 12 | 3 | 0.16 s | 5000 cm |
-| 1 | SMG | 8 | 5 | 0.09 s | 3800 cm |
-| 2 | LMG | 10 | 6 | 0.11 s | 5200 cm |
-| 3 | Sniper | 30 | 1 | 0.60 s | 8000 cm |
+| 0 | Rifle | 8 | 3 | 0.22 s | 3200 cm |
+| 1 | SMG | 5 | 4 | 0.12 s | 1900 cm |
+| 2 | LMG | 6 | 5 | 0.16 s | 3600 cm |
+| 3 | Sniper | 16 | 1 | 1.00 s | 6000 cm |
 
-Aim spread is 0.4 degrees for the Sniper and 1.4 degrees for the other archetypes.
+Aim spread is 0.6 degrees for the Sniper, 2.8 for Rifle, 3.6 for SMG and 3.2 for LMG. Bots wait about 1.1 s before their first shot, fire bursts with a 1.5 s ± 0.6 s pause, and at most 2 bots can shoot in the same 1.2 s. Default bot count is 4, respawn delay 8 s.
 
 ## Test hooks (map URL options)
 

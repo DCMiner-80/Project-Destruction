@@ -17,6 +17,8 @@
 #include "Combat/PDThrowable.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
 #include "Navigation/PathFollowingComponent.h"
@@ -28,6 +30,20 @@
 const FName APDBotAIController::TargetActorKey(TEXT("TargetActor"));
 const FName APDBotAIController::StrafePointKey(TEXT("StrafePoint"));
 const FName APDBotAIController::LastKnownLocationKey(TEXT("LastKnownLocation"));
+
+namespace
+{
+	// Fire discipline: at most 2 bots may shoot in any 1.2 s window, per world (game thread only).
+	struct FPDFireGateEntry
+	{
+		TWeakObjectPtr<APDBotAIController> Controller;
+		TWeakObjectPtr<const UWorld> World;
+		double Time = 0.0;
+	};
+	TArray<FPDFireGateEntry> GPDRecentShooters;
+	constexpr int32 PDBotMaxConcurrentShooters = 2;
+	constexpr double PDBotFireWindowSeconds = 1.2;
+}
 
 APDBotAIController::APDBotAIController()
 {
@@ -74,6 +90,7 @@ void APDBotAIController::OnPossess(APawn* InPawn)
 	LastFleeTime = -1000.f;
 	LastDodgeTime = -1000.f;
 	bDodgeToRight = true;
+	ApplyArchetypeMovement();
 
 	// Bind the damage delegate of the new pawn's health component (unbind a previous one first).
 	UPDHealthComponent* NewHealth = InPawn ? InPawn->FindComponentByClass<UPDHealthComponent>() : nullptr;
@@ -238,18 +255,25 @@ void APDBotAIController::Tick(float DeltaSeconds)
 		const bool bFleeing = (SeekNow - LastFleeTime) < 1.0f;
 		if (!bFleeing && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
 		{
-			SeekRetryTime = 0.75f;
+			SeekRetryTime = 1.5f;
 			if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0))
 			{
 				const UPDHealthComponent* PlayerHealth = PlayerPawn->FindComponentByClass<UPDHealthComponent>();
 				if (PlayerHealth == nullptr || !PlayerHealth->IsDead())
 				{
-					const EPathFollowingRequestResult::Type SeekResult = MoveToLocation(PlayerPawn->GetActorLocation(), 150.f, true, true, false, true, nullptr, true);
+					// Realistic approach: close in to about 12 m and hold there until sight picks the player up,
+					// instead of sprinting straight at the player.
+					const FVector PlayerLocation = PlayerPawn->GetActorLocation();
+					FVector AwayFromPlayer = ControlledPawn->GetActorLocation() - PlayerLocation;
+					AwayFromPlayer.Z = 0.f;
+					const FVector AwayDir = AwayFromPlayer.IsNearlyZero() ? FVector::ForwardVector : AwayFromPlayer.GetSafeNormal();
+					const FVector SeekTarget(PlayerLocation.X + AwayDir.X * 1200.f, PlayerLocation.Y + AwayDir.Y * 1200.f, PlayerLocation.Z);
+					const EPathFollowingRequestResult::Type SeekResult = MoveToLocation(SeekTarget, 150.f, true, true, false, true, nullptr, true);
 					UE_LOG(LogPD, Verbose, TEXT("PDBotAIController: %s seeking player, MoveToLocation result=%d."), *GetName(), static_cast<int32>(SeekResult));
-					// Navmesh broken by destruction: steer straight at the player instead.
+					// Navmesh broken by destruction: steer straight at the seek point instead.
 					if (SeekResult == EPathFollowingRequestResult::Failed)
 					{
-						StartDirectMove(PlayerPawn->GetActorLocation(), 150.f);
+						StartDirectMove(SeekTarget, 150.f);
 					}
 				}
 			}
@@ -324,7 +348,8 @@ void APDBotAIController::BuildRuntimeBehaviorTree(UBehaviorTree* Tree)
 	UBTTask_PDStrafeToTarget* StrafeTask = NewObject<UBTTask_PDStrafeToTarget>(Tree, TEXT("PDStrafeToTarget"));
 	FireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTarget"));
 	UBTTask_Wait* PauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPause"));
-	PauseTask->WaitTime = 0.5f;
+	PauseTask->WaitTime = 1.5f;
+	PauseTask->RandomDeviation = 0.6f;
 	AddTaskChild(MainLoop, SelectTask);
 	AddTaskChild(MainLoop, StrafeTask);
 	AddTaskChild(MainLoop, FireTask);
@@ -335,7 +360,8 @@ void APDBotAIController::BuildRuntimeBehaviorTree(UBehaviorTree* Tree)
 	FireLoop->NodeName = TEXT("PD Fire In Place");
 	FallbackFireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTargetFallback"));
 	UBTTask_Wait* FallbackPauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPauseFallback"));
-	FallbackPauseTask->WaitTime = 0.5f;
+	FallbackPauseTask->WaitTime = 1.5f;
+	FallbackPauseTask->RandomDeviation = 0.6f;
 	AddTaskChild(FireLoop, FallbackFireTask);
 	AddTaskChild(FireLoop, FallbackPauseTask);
 
@@ -377,21 +403,22 @@ void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
 {
 	ArchetypeIndex = ((InArchetypeIndex % 4) + 4) % 4;
 
-	ArchetypeDamage = 12.f;
+	ArchetypeDamage = 8.f;
 	ArchetypeShots = 3;
-	ArchetypeInterval = 0.16f;
-	ArchetypeRange = 5000.f;
+	ArchetypeInterval = 0.22f;
+	ArchetypeRange = 3200.f;
+	ArchetypeWalkSpeed = 250.f;
 	const TCHAR* ArchetypeName = TEXT("Rifle");
 	switch (ArchetypeIndex)
 	{
 	case 1:
-		ArchetypeDamage = 8.f; ArchetypeShots = 5; ArchetypeInterval = 0.09f; ArchetypeRange = 3800.f; ArchetypeName = TEXT("SMG");
+		ArchetypeDamage = 5.f; ArchetypeShots = 4; ArchetypeInterval = 0.12f; ArchetypeRange = 1900.f; ArchetypeWalkSpeed = 310.f; ArchetypeName = TEXT("SMG");
 		break;
 	case 2:
-		ArchetypeDamage = 10.f; ArchetypeShots = 6; ArchetypeInterval = 0.11f; ArchetypeRange = 5200.f; ArchetypeName = TEXT("LMG");
+		ArchetypeDamage = 6.f; ArchetypeShots = 5; ArchetypeInterval = 0.16f; ArchetypeRange = 3600.f; ArchetypeWalkSpeed = 230.f; ArchetypeName = TEXT("LMG");
 		break;
 	case 3:
-		ArchetypeDamage = 30.f; ArchetypeShots = 1; ArchetypeInterval = 0.6f; ArchetypeRange = 8000.f; ArchetypeName = TEXT("Sniper");
+		ArchetypeDamage = 16.f; ArchetypeShots = 1; ArchetypeInterval = 1.0f; ArchetypeRange = 6000.f; ArchetypeWalkSpeed = 210.f; ArchetypeName = TEXT("Sniper");
 		break;
 	default:
 		break;
@@ -399,8 +426,57 @@ void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
 
 	// If possession has not built the runtime tree yet, BuildRuntimeBehaviorTree applies the profile later.
 	const int32 TasksUpdated = ApplyArchetypeToTasks();
-	UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s archetype %d (%s) dmg=%.0f shots=%d interval=%.2f range=%.0f tasks=%d"),
-		*GetNameSafe(this), ArchetypeIndex, ArchetypeName, ArchetypeDamage, ArchetypeShots, ArchetypeInterval, ArchetypeRange, TasksUpdated);
+	ApplyArchetypeMovement();
+	UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s archetype %d (%s) dmg=%.0f shots=%d interval=%.2f range=%.0f speed=%.0f tasks=%d"),
+		*GetNameSafe(this), ArchetypeIndex, ArchetypeName, ArchetypeDamage, ArchetypeShots, ArchetypeInterval, ArchetypeRange, ArchetypeWalkSpeed, TasksUpdated);
+}
+
+void APDBotAIController::ApplyArchetypeMovement()
+{
+	if (ACharacter* BotChar = Cast<ACharacter>(GetPawn()))
+	{
+		if (UCharacterMovementComponent* Move = BotChar->GetCharacterMovement())
+		{
+			Move->MaxWalkSpeed = ArchetypeWalkSpeed;
+		}
+	}
+}
+
+bool APDBotAIController::CanOpenFireNow(double Now)
+{
+	const UWorld* World = GetWorld();
+
+	// Drop stale entries (dead / gone controllers, other worlds, or shots older than the window).
+	for (int32 Index = GPDRecentShooters.Num() - 1; Index >= 0; --Index)
+	{
+		const FPDFireGateEntry& Entry = GPDRecentShooters[Index];
+		if (!Entry.Controller.IsValid() || Entry.World.Get() != World || (Now - Entry.Time) > PDBotFireWindowSeconds)
+		{
+			GPDRecentShooters.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+	}
+
+	// This bot is already firing: refresh its time stamp and stay allowed.
+	for (FPDFireGateEntry& Entry : GPDRecentShooters)
+	{
+		if (Entry.Controller.Get() == this)
+		{
+			Entry.Time = Now;
+			return true;
+		}
+	}
+
+	if (GPDRecentShooters.Num() >= PDBotMaxConcurrentShooters)
+	{
+		return false;
+	}
+
+	FPDFireGateEntry NewEntry;
+	NewEntry.Controller = this;
+	NewEntry.World = World;
+	NewEntry.Time = Now;
+	GPDRecentShooters.Add(NewEntry);
+	return true;
 }
 
 int32 APDBotAIController::ApplyArchetypeToTasks()
@@ -423,7 +499,17 @@ int32 APDBotAIController::ApplyArchetypeToTasks()
 
 float APDBotAIController::GetBotAimSpreadDegrees() const
 {
-	return ArchetypeIndex == 3 ? 0.4f : 1.4f;
+	switch (ArchetypeIndex)
+	{
+	case 1:
+		return 3.6f; // SMG
+	case 2:
+		return 3.2f; // LMG
+	case 3:
+		return 0.6f; // Sniper
+	default:
+		return 2.8f; // Rifle
+	}
 }
 
 void APDBotAIController::HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal)

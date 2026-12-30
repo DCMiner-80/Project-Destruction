@@ -32,7 +32,7 @@ public:
 	/** Builds the parts (first call for a player pawn) and refreshes visibility for the current owner state. */
 	void RefreshForOwner();
 
-	/** Maps a weapon id from FPDWeaponConfig::WeaponId to a view model layout index (0..4). */
+	/** Maps a weapon id from FPDWeaponConfig::WeaponId to its view model layout index (0..16, one per slot). */
 	static int32 GetWeaponIndexForId(const FName& WeaponId);
 
 protected:

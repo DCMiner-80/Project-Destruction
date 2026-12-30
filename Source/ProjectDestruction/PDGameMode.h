@@ -50,6 +50,9 @@ public:
 	/** Player spawns at the first PlayerStart NOT tagged "Bot"; tagged starts are reserved for bots. */
 	virtual AActor* ChoosePlayerStart_Implementation(AController* Player) override;
 
+	/** Spawns one drivable ground vehicle and one flyable plane near the player start. */
+	void SpawnVehicles();
+
 	/** Spawns TestBotCount bots of BotClass with APDBotAIController. Does nothing if BotClass is null. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Game")
 	void SpawnTestBots();
@@ -75,7 +78,7 @@ public:
 
 	/** Seconds after a bot dies until its slot respawns at the same transform with the same archetype. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
-	float BotRespawnDelay = 5.f;
+	float BotRespawnDelay = 8.f;
 
 	/** Map URL option ?MOAB=<seconds>: calls a MOAB on the player that many seconds after StartPlay (0 = off). Test hook. */
 	float MOABTestDelay = 0.f;
@@ -99,7 +102,7 @@ public:
 
 	/** Number of bots spawned on StartPlay. Tagged "Bot" starts are used first, then cycled. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0", ClampMax = "16"))
-	int32 TestBotCount = 8;
+	int32 TestBotCount = 4;
 
 	/** Horizontal distance from the PlayerStart to each bot. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Game", meta = (ClampMin = "0.0"))
@@ -119,6 +122,7 @@ private:
 
 	/** Parallel to SpawnedBots; never shrinks while the map runs, so captured slot indices stay valid. */
 	TArray<FPDBotSlot> BotSlots;
+
 
 	/** Bot death callback. OnDeath passes only the killer, so all dead-and-uncounted slots are processed. */
 	UFUNCTION()

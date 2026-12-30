@@ -29,9 +29,9 @@ namespace
 	constexpr float PropDestroyMaxExtent = 300.f;
 	constexpr float ThrowableFallbackLife = 15.f;
 
-	const TCHAR* const SpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
-	const TCHAR* const CubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
-	const TCHAR* const CylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
+	const TCHAR* const ThrowSpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
+	const TCHAR* const ThrowCubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
+	const TCHAR* const ThrowCylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
 }
 
 APDThrowable::APDThrowable()
@@ -114,9 +114,9 @@ void APDThrowable::BuildVisuals()
 	}
 	bVisualsBuilt = true;
 
-	UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, SpherePath);
-	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, CubePath);
-	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, CylinderPath);
+	UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, ThrowSpherePath);
+	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, ThrowCubePath);
+	UStaticMesh* Cylinder = LoadObject<UStaticMesh>(nullptr, ThrowCylinderPath);
 
 	if (Kind == EPDThrowableKind::FragGrenade)
 	{

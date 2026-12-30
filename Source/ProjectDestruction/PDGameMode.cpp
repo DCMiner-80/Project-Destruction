@@ -19,6 +19,7 @@
 #include "ProjectDestruction.h"
 #include "TimerManager.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
 namespace
@@ -106,6 +107,7 @@ void APDGameMode::StartPlay()
 {
 	Super::StartPlay();
 	SpawnTestBots();
+	SpawnVehicles();
 
 	if (MOABTestDelay > 0.f)
 	{
@@ -424,6 +426,48 @@ void APDGameMode::SpawnTestBots()
 	UE_LOG(LogPD, Log, TEXT("PDGameMode spawned %d test bots."), SpawnedBots.Num());
 }
 
+void APDGameMode::SpawnVehicles()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+
+	// Use the player (untagged) PlayerStart so the vehicles sit next to the spawn point.
+	FVector Origin = FVector::ZeroVector;
+	float Yaw = 0.f;
+	for (TActorIterator<APlayerStart> It(World); It; ++It)
+	{
+		const APlayerStart* Start = *It;
+		if (Start != nullptr && !Start->PlayerStartTag.IsEqual(FName(PDBotSpawnTagName)))
+		{
+			Origin = Start->GetActorLocation();
+			Yaw = Start->GetActorRotation().Yaw;
+			break;
+		}
+	}
+
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	const FRotator Face(0.f, Yaw, 0.f);
+	const FVector Right = FRotationMatrix(Face).GetUnitAxis(EAxis::Y);
+
+	// Ground vehicle (red car) 4.2 m to the right of the spawn, plane (blue) 4.4 m to the left and low enough to reach with F.
+	const FVector CarLocation = Origin + Right * 420.f + FVector(0.f, 0.f, 90.f);
+	if (APDVehicle* Car = World->SpawnActor<APDVehicle>(APDVehicle::StaticClass(), FTransform(Face, CarLocation), SpawnParams))
+	{
+		Car->InitializeVehicle(false, FLinearColor(0.45f, 0.03f, 0.02f, 1.f));
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (ground=1) at (%.0f,%.0f,%.0f)."), CarLocation.X, CarLocation.Y, CarLocation.Z);
+	}
+	const FVector PlaneLocation = Origin - Right * 440.f + FVector(0.f, 0.f, 120.f);
+	if (APDVehicle* Plane = World->SpawnActor<APDVehicle>(APDVehicle::StaticClass(), FTransform(Face, PlaneLocation), SpawnParams))
+	{
+		Plane->InitializeVehicle(true, FLinearColor(0.05f, 0.12f, 0.35f, 1.f));
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (fly=1) at (%.0f,%.0f,%.0f)."), PlaneLocation.X, PlaneLocation.Y, PlaneLocation.Z);
+	}
+}
+
 void APDGameMode::RespawnPlayer(APlayerController* PlayerController)
 {
 	if (PlayerController == nullptr)
@@ -435,7 +479,11 @@ void APDGameMode::RespawnPlayer(APlayerController* PlayerController)
 	if (OldPawn != nullptr)
 	{
 		PlayerController->UnPossess();
-		OldPawn->Destroy();
+		// A vehicle is never destroyed with the player: it stays parked for the next life.
+		if (!OldPawn->IsA(APDVehicle::StaticClass()))
+		{
+			OldPawn->Destroy();
+		}
 	}
 
 	RestartPlayer(PlayerController);

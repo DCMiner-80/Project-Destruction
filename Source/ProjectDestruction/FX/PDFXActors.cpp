@@ -9,11 +9,11 @@
 
 namespace
 {
-	const TCHAR* const CubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
-	const TCHAR* const SpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
-	const TCHAR* const CylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
+	const TCHAR* const FXACubePath = TEXT("/Engine/BasicShapes/Cube.Cube");
+	const TCHAR* const FXASpherePath = TEXT("/Engine/BasicShapes/Sphere.Sphere");
+	const TCHAR* const FXACylinderPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
 
-	const FName OpacityParam(TEXT("Opacity"));
+	const FName FXAOpacityParam(TEXT("Opacity"));
 }
 
 APDTransientFX::APDTransientFX()
@@ -31,7 +31,7 @@ UStaticMesh* APDTransientFX::GetCube()
 {
 	if (!CubeMesh)
 	{
-		CubeMesh = LoadObject<UStaticMesh>(nullptr, CubePath);
+		CubeMesh = LoadObject<UStaticMesh>(nullptr, FXACubePath);
 	}
 	return CubeMesh;
 }
@@ -40,7 +40,7 @@ UStaticMesh* APDTransientFX::GetSphere()
 {
 	if (!SphereMesh)
 	{
-		SphereMesh = LoadObject<UStaticMesh>(nullptr, SpherePath);
+		SphereMesh = LoadObject<UStaticMesh>(nullptr, FXASpherePath);
 	}
 	return SphereMesh;
 }
@@ -49,7 +49,7 @@ UStaticMesh* APDTransientFX::GetCylinder()
 {
 	if (!CylinderMesh)
 	{
-		CylinderMesh = LoadObject<UStaticMesh>(nullptr, CylinderPath);
+		CylinderMesh = LoadObject<UStaticMesh>(nullptr, FXACylinderPath);
 	}
 	return CylinderMesh;
 }
@@ -160,7 +160,7 @@ void APDTransientFX::Tick(float DeltaSeconds)
 		Part.Comp->SetRelativeScale3D(Part.BaseScale * FMath::Lerp(Part.StartMul, Part.EndMul, Eased));
 		if (Part.MID && Part.bFade)
 		{
-			Part.MID->SetScalarParameterValue(OpacityParam, Part.Opacity * (1.f - Alpha));
+			Part.MID->SetScalarParameterValue(FXAOpacityParam, Part.Opacity * (1.f - Alpha));
 		}
 	}
 

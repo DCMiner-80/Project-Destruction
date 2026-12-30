@@ -144,6 +144,10 @@ private:
 	bool bHUDHitMarkerHeadshot = false;
 	bool bHUDHitMarkerKilled = false;
 
+	/** Short weapon-switch flash text (drawn bottom-centre until HUDWeaponFlashUntil world time). */
+	FString HUDWeaponFlashText;
+	double HUDWeaponFlashUntil = 0.0;
+
 	/** One-shot timer that removes the hit marker. */
 	FTimerHandle HitMarkerTimerHandle;
 

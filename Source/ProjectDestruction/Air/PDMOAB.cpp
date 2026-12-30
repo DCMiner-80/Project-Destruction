@@ -220,6 +220,54 @@ void APDMOAB::Explode(const FVector& GroundPoint, const FVector& GroundNormal, c
 
 	UE_LOG(LogPD, Log, TEXT("PDMOAB: detonating (%s) at (%.0f,%.0f,%.0f)"), Reason, GroundPoint.X, GroundPoint.Y, GroundPoint.Z);
 
+	// 1a. Vehicle wreck debris: one burst per vehicle cluster inside the blast, spawned before the parts are destroyed.
+	// Debris has its own global actor cap (24), so this never grows without bound.
+	{
+		TSet<FIntVector> VehicleClusters;
+		int32 ClustersSpawned = 0;
+		int32 VehicleParts = 0;
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			AActor* Actor = *It;
+			if (!IsValid(Actor) || Actor == this || !Actor->ActorHasTag(FName(TEXT("PDVehicle"))) || !Actor->ActorHasTag(FName(TEXT("PDDestructible"))))
+			{
+				continue;
+			}
+			const FVector PartLocation = Actor->GetActorLocation();
+			if (FVector::DistSquared(PartLocation, Center) > Radius * Radius)
+			{
+				continue;
+			}
+			++VehicleParts;
+			// 500 cm buckets merge the parts of one vehicle (cars ~440 cm, bus ~1050 cm) into one or two clusters.
+			const FIntVector ClusterKey(FMath::RoundToInt(PartLocation.X / 500.f), FMath::RoundToInt(PartLocation.Y / 500.f), 0);
+			bool bAlreadySeen = false;
+			for (const FIntVector& Seen : VehicleClusters)
+			{
+				if (Seen == ClusterKey)
+				{
+					bAlreadySeen = true;
+					break;
+				}
+			}
+			if (bAlreadySeen)
+			{
+				continue;
+			}
+			VehicleClusters.Add(ClusterKey);
+			if (ClustersSpawned < 6)
+			{
+				FPDFX::SpawnDebris(World, FVector(PartLocation.X, PartLocation.Y, 60.f), FVector::UpVector, 350.f, 4, 24.f);
+				++ClustersSpawned;
+				UE_LOG(LogPD, Log, TEXT("PDMOAB: vehicle wreck debris at (%.0f,%.0f,%.0f)"), PartLocation.X, PartLocation.Y, PartLocation.Z);
+			}
+		}
+		if (VehicleParts > 0)
+		{
+			UE_LOG(LogPD, Log, TEXT("PDMOAB: %d vehicle parts in blast, %d wreck debris bursts spawned."), VehicleParts, ClustersSpawned);
+		}
+	}
+
 	// 1. Map destruction: everything tagged PDDestructible inside the blast, nothing tagged PDEnduring.
 	// Budgeted: the queue collects the actors now and a pump destroys at most 16 per frame (no frame spike).
 	const int32 DestroyedActors = FPDFX::QueueDestructiblesInRadius(World, Center, Radius, 0.f, this);

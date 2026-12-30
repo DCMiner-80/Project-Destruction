@@ -139,9 +139,12 @@ def spawn(mesh_name, label, folder, x, y, z, sx, sy, sz, mat, yaw=0.0, pitch=0.0
     except Exception:
         pass
     # Destruction tags: Env/Ground and Block_* geometry endure explosions, everything else can be destroyed.
+    # Vehicle parts also carry PDDestructible + PDVehicle so the MOAB can spawn wreck debris per vehicle.
     try:
         if folder == 'Env/Ground' or label.startswith('Block_'):
             a.set_editor_property('tags', [unreal.Name('PDEnduring')])
+        elif folder == 'Cover/Vehicles':
+            a.set_editor_property('tags', [unreal.Name('PDDestructible'), unreal.Name('PDVehicle')])
         else:
             a.set_editor_property('tags', [unreal.Name('PDDestructible')])
     except Exception as e:
@@ -760,6 +763,10 @@ def build():
         cyl('Bollard_%d' % i, 'Props/Plaza', bx, by, 15.0, 16.0, 75.0, 'PaintYellow')
 
     # ---------------- vehicles
+    # Main street around the player start (-3900, -200 facing +X): red sedan and blue van are in
+    # clear view from spawn, white sedan further down the road; bus and APC sit near the plaza.
+    sedan('Car_Red_Start', -3450.0, 230.0, 12.0, 'CarRed')
+    van('Van_Blue_Start', -3350.0, -300.0, 0.0, 'CarBlue')
     sedan('Car_Red_SW', -1300.0, 430.0, 15.0, 'CarRed')
     van('Van_White_E', 1250.0, -440.0, -12.0, 'CarWhite')
     sedan('Car_Blue_E', 3000.0, 440.0, 8.0, 'CarBlue')
@@ -767,9 +774,12 @@ def build():
     sedan('Sedan_Silver_E', 430.0, 470.0, 168.0, 'CarSilver')
     pickup('Pickup_Green_W', -2250.0, 480.0, 4.0, 'CarGreen')
     box_truck('BoxTruck_NW', -3750.0, 470.0, 0.0, 'CarRed')
+    pickup('Pickup_E_Mid', 3200.0, -420.0, 174.0, 'CarGreen')
     suv('SUV_Black_E', 1950.0, -430.0, -6.0, 'CarBlack')
+    suv('SUV_Center_E', 1500.0, -200.0, 176.0, 'CarSilver')
+    sedan('Car_White_Mid', -1700.0, -250.0, 6.0, 'CarWhite')
     city_bus('CityBus_E', 2520.0, 460.0, 180.0, 'CarYellow')
-    apc('APC_E', 2050.0, -120.0, -14.0, 'Military')
+    apc('APC_Centre', 2200.0, 120.0, -8.0, 'Military')
     forklift('Forklift_Warehouse', 3420.0, 1780.0, 180.0, 'Forklift')
     van('Van_AlleyN', -500.0, 2300.0, 0.0, 'CarSilver')
     pickup('Pickup_AlleyS', 2850.0, -2380.0, 4.0, 'CarBlue')

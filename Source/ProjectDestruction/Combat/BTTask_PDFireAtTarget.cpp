@@ -54,7 +54,11 @@ EBTNodeResult::Type UBTTask_PDFireAtTarget::ExecuteTask(UBehaviorTreeComponent& 
 	}
 
 	Memory->ShotsRemaining = FMath::Max(BurstShots, 1);
-	Memory->TimeSinceLastShot = FMath::Max(FireInterval, 0.01f); // first shot fires on the first tick
+	// Realistic reaction time: the bot needs a moment before the first shot of this burst.
+	const float SafeDelay = FMath::Max(ReactionDelay, 0.f);
+	Memory->ReactionTime = (SafeDelay > 0.f) ? FMath::FRandRange(SafeDelay * 0.7f, SafeDelay * 1.3f) : 0.f;
+	Memory->ReactionElapsed = 0.f;
+	Memory->TimeSinceLastShot = 0.f;
 	return EBTNodeResult::InProgress;
 }
 
@@ -68,6 +72,18 @@ void UBTTask_PDFireAtTarget::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* 
 	}
 
 	const float Interval = FMath::Max(FireInterval, 0.01f);
+
+	// Reaction phase: no shots until the reaction timer has elapsed.
+	if (Memory->ReactionElapsed < Memory->ReactionTime)
+	{
+		Memory->ReactionElapsed += DeltaSeconds;
+		if (Memory->ReactionElapsed < Memory->ReactionTime)
+		{
+			return;
+		}
+		Memory->TimeSinceLastShot = Interval; // first shot is due right after the reaction
+	}
+
 	Memory->TimeSinceLastShot += DeltaSeconds;
 
 	// A long frame can cover more than one interval; fire each shot that is due.
@@ -80,10 +96,24 @@ void UBTTask_PDFireAtTarget::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* 
 			return;
 		}
 
-		if (!FireSingleShot(OwnerComp))
+		const EPDFireShotResult ShotResult = FireSingleShot(OwnerComp);
+		if (ShotResult == EPDFireShotResult::Failed)
 		{
 			Memory->ShotsRemaining = 0;
 			FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
+			return;
+		}
+		if (ShotResult == EPDFireShotResult::Held)
+		{
+			// Fire discipline: wait for a slot without spending a shot from this burst.
+			Memory->TimeSinceLastShot = Interval;
+			return;
+		}
+		if (ShotResult == EPDFireShotResult::OutOfRange)
+		{
+			// Target is beyond MaxRange: end the burst so the tree can pick a new strafe point.
+			Memory->ShotsRemaining = 0;
+			FinishLatentTask(OwnerComp, EBTNodeResult::Succeeded);
 			return;
 		}
 		Memory->TimeSinceLastShot -= Interval;
@@ -96,7 +126,7 @@ void UBTTask_PDFireAtTarget::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* 
 	}
 }
 
-bool UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) const
+EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) const
 {
 	AAIController* AIController = OwnerComp.GetAIOwner();
 	APawn* Pawn = AIController ? AIController->GetPawn() : nullptr;
@@ -105,7 +135,7 @@ bool UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) c
 
 	if (Pawn == nullptr || World == nullptr || !IsValid(Target))
 	{
-		return false;
+		return EPDFireShotResult::Failed;
 	}
 
 	// Dead bots stop firing (HandleDeath disables movement, but the behavior tree stays alive).
@@ -113,7 +143,7 @@ bool UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) c
 	{
 		if (Health->IsDead())
 		{
-			return false;
+			return EPDFireShotResult::Failed;
 		}
 	}
 
@@ -122,16 +152,31 @@ bool UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) c
 	{
 		if (TargetHealth->IsDead())
 		{
-			return false;
+			return EPDFireShotResult::Failed;
 		}
 	}
 
 	const FVector Start = Pawn->GetPawnViewLocation();
 	const FVector AimPoint = Target->GetActorLocation() + FVector(0.f, 0.f, AimHeightOffset);
+
+	// Too far away: this burst ends quietly (the bullet would expire before it could reach the target anyway).
+	if (FVector::Dist(Start, AimPoint) > MaxRange)
+	{
+		return EPDFireShotResult::OutOfRange;
+	}
+
+	APDBotAIController* BotAI = Cast<APDBotAIController>(AIController);
+
+	// Fire discipline: only a few bots may shoot at the same time (game thread only).
+	if (BotAI != nullptr && !BotAI->CanOpenFireNow(World->GetTimeSeconds()))
+	{
+		return EPDFireShotResult::Held;
+	}
+
 	FVector ShotDirection = (AimPoint - Start).GetSafeNormal();
 
 	// Per-archetype aim spread: bots are not perfect shots; the cone half-angle comes from the controller.
-	if (const APDBotAIController* BotAI = Cast<APDBotAIController>(AIController))
+	if (BotAI != nullptr)
 	{
 		const float SpreadDegrees = BotAI->GetBotAimSpreadDegrees();
 		if (SpreadDegrees > 0.f)
@@ -158,5 +203,5 @@ bool UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent& OwnerComp) c
 
 	UE_LOG(LogPD, Verbose, TEXT("BTTask_PDFireAtTarget: %s fired a bullet toward %s"), *Pawn->GetName(), *Target->GetName());
 
-	return true;
+	return EPDFireShotResult::Fired;
 }

@@ -4,11 +4,26 @@
 #include "BehaviorTree/BTTaskNode.h"
 #include "BTTask_PDFireAtTarget.generated.h"
 
+/** Result of one shot attempt inside a burst. */
+enum class EPDFireShotResult : uint8
+{
+	Fired,
+	Held,        // fire discipline denied the shot right now: keep the shot and retry next tick
+	OutOfRange,  // target is beyond MaxRange: end this burst so the tree can pick a new strafe point
+	Failed       // invalid setup, dead bot or dead target
+};
+
 /** Per-instance memory for the latent burst fire task (one block per Behavior Tree instance). */
 struct FPDFireAtTargetMemory
 {
 	/** Seconds accumulated since the previous shot. */
 	float TimeSinceLastShot = 0.f;
+
+	/** Seconds spent reacting before this burst may start. */
+	float ReactionElapsed = 0.f;
+
+	/** Reaction time (seconds) chosen at task start for this burst. */
+	float ReactionTime = 0.f;
 
 	/** Shots still to fire in this burst. */
 	int32 ShotsRemaining = 0;
@@ -40,13 +55,17 @@ public:
 	UPROPERTY(EditAnywhere, Category = "PD|AI", meta = (ClampMin = "0.01"))
 	float FireInterval = 0.12f;
 
-	/** Shots per execution. The task stays InProgress for BurstShots * FireInterval seconds. */
+	/** Shots per execution. The task stays InProgress for the reaction delay plus BurstShots * FireInterval seconds (a gated shot waits, it is not skipped). */
 	UPROPERTY(EditAnywhere, Category = "PD|AI", meta = (ClampMin = "1", ClampMax = "30"))
 	int32 BurstShots = 3;
 
 	/** Bullet range in cm. */
 	UPROPERTY(EditAnywhere, Category = "PD|AI", meta = (ClampMin = "100.0"))
 	float MaxRange = 5000.f;
+
+	/** Base reaction delay (seconds) before the first shot of a burst; each burst uses 0.7x..1.3x of it. */
+	UPROPERTY(EditAnywhere, Category = "PD|AI", meta = (ClampMin = "0.0", ClampMax = "5.0"))
+	float ReactionDelay = 1.1f;
 
 	/** Vertical offset (cm) added to the target actor location when aiming. */
 	UPROPERTY(EditAnywhere, Category = "PD|AI")
@@ -56,6 +75,6 @@ private:
 	/** Reads the TargetActor key from the Blackboard. */
 	AActor* ResolveTarget(UBehaviorTreeComponent& OwnerComp) const;
 
-	/** Spawns one travelling bullet toward the target; damage is applied when the bullet arrives. */
-	bool FireSingleShot(UBehaviorTreeComponent& OwnerComp) const;
+	/** Tries to fire one travelling bullet toward the target; damage is applied when the bullet arrives. */
+	EPDFireShotResult FireSingleShot(UBehaviorTreeComponent& OwnerComp) const;
 };

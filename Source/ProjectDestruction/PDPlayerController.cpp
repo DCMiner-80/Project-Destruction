@@ -125,6 +125,8 @@ void APDPlayerController::CreateAndBindHUD()
 		}
 	}
 
+	// When the player drives a vehicle the pawn is not a character: keep the existing HUD binding
+	// (it stays attached to the driver character and rebinds on respawn or on exit if needed).
 	APDCharacter* Char = Cast<APDCharacter>(GetPawn());
 	if (HUDWidget && Char)
 	{

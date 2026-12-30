@@ -291,6 +291,15 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		const FString KillsText = FString::Printf(TEXT("KILLS  %d"), PlayerKills);
 		const FVector2f KillsSize = MeasureText(KillsText, SmallFont);
 		DrawTextShadowed(KillsText, RightX - KillsSize.X, LocalSize.Y - 132.f * UIScale, SmallFont, PlayerKills > 0 ? HUDColorWhite : HUDColorDim);
+
+		// Short bright flash bottom-centre after a weapon switch.
+		const UWorld* FlashWorld = GetWorld();
+		if (FlashWorld != nullptr && !HUDWeaponFlashText.IsEmpty() && FlashWorld->GetTimeSeconds() < HUDWeaponFlashUntil)
+		{
+			const FSlateFontInfo FlashFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(24.f * UIScale));
+			const FVector2f FlashSize = MeasureText(HUDWeaponFlashText, FlashFont);
+			DrawTextShadowed(HUDWeaponFlashText, Center.X - FlashSize.X * 0.5f, LocalSize.Y - 132.f * UIScale, FlashFont, HUDColorReload);
+		}
 	}
 
 	// ---- Secondary weapon and air support hints (bottom-left, above the health text) ----
@@ -298,10 +307,10 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		const float BarX = MarginX;
 		const float BarY = LocalSize.Y - 62.f * UIScale;
 		const FString MOABText = MOABCooldownRemaining > 0.f
-			? FString::Printf(TEXT("6/B MOAB %ds"), FMath::CeilToInt(MOABCooldownRemaining))
-			: FString(TEXT("6/B MOAB READY"));
+			? FString::Printf(TEXT("B MOAB %ds"), FMath::CeilToInt(MOABCooldownRemaining))
+			: FString(TEXT("B MOAB READY"));
 		const FLinearColor MOABColor = MOABCooldownRemaining > 0.f ? HUDColorDim : HUDColorReload;
-		const FString EquipText = FString::Printf(TEXT("G FRAG x%d    Q STICKY MINE x%d    %s"), HUDLethalCharges, HUDTacticalCharges, *MOABText);
+		const FString EquipText = FString::Printf(TEXT("G FRAG x%d   Q STICKY x%d   %s   WHEEL / 1-0: SWITCH GUN"), HUDLethalCharges, HUDTacticalCharges, *MOABText);
 		DrawTextShadowed(EquipText, BarX, BarY - 52.f * UIScale, SmallFont, MOABColor);
 	}
 
@@ -463,6 +472,9 @@ void UPDHUDWidget::HandleWeaponChanged(FName /*WeaponId*/, int32 InCurrentAmmo, 
 		HUDWeaponCount = FMath::Max(1, Weapon->GetWeaponCount());
 		UpdateWeaponName(HUDWeaponName, HUDWeaponSlot, HUDWeaponCount);
 	}
+	// Bright 2 s switch flash so a weapon change is obvious even in a firefight.
+	HUDWeaponFlashText = FString::Printf(TEXT(">> %s  [%d/%d]"), *HUDWeaponName, HUDWeaponSlot, HUDWeaponCount);
+	HUDWeaponFlashUntil = (GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0) + 2.0;
 	InvalidateLayoutAndVolatility();
 	UE_LOG(LogPD, Verbose, TEXT("PDHUDWidget weapon '%s' [%d/%d] ammo %d/%d"), *HUDWeaponName, HUDWeaponSlot, HUDWeaponCount, HUDAmmo, HUDReserveAmmo);
 	UpdateAmmo(HUDAmmo, HUDReserveAmmo);

@@ -13,6 +13,7 @@
 #include "FX/PDBullet.h"
 #include "FX/PDFX.h"
 #include "Weapons/PDWeaponCatalog.h"
+#include "Weapons/PDWeaponViewModel.h"
 
 UPDWeaponComponent::UPDWeaponComponent()
 {
@@ -725,6 +726,8 @@ void UPDWeaponComponent::EquipWeapon(int32 NewIndex)
 	const FPDWeaponConfig Cfg = GetConfig();
 	OnWeaponEquipped(Cfg.WeaponId);
 	UE_LOG(LogPD, Verbose, TEXT("PDWeapon equipped %s [%d/%d] ammo %d/%d"), *Cfg.DisplayName, CurrentWeaponIndex + 1, Weapons.Num(), GetCurrentAmmo(), GetReserveAmmo());
+	// The first-person view model follows the weapon id every tick; log the layout so tests can confirm the gun changes.
+	UE_LOG(LogPD, Verbose, TEXT("PDWeapon: view model changed to %d for %s"), UPDWeaponViewModel::GetWeaponIndexForId(Cfg.WeaponId), *Cfg.DisplayName);
 	OnWeaponChanged.Broadcast(Cfg.WeaponId, GetCurrentAmmo(), GetReserveAmmo());
 	OnAmmoChanged.Broadcast(GetCurrentAmmo(), GetReserveAmmo());
 	RecomputeSpreadAndBroadcast();

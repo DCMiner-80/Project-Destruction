@@ -20,6 +20,7 @@
 #include "ProjectDestruction.h"
 #include "TimerManager.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 #include "Weapons/PDWeaponViewModel.h"
 
@@ -118,27 +119,28 @@ void APDCharacter::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 
 	// Direct key poll for the MOAB air support call. MOAB has no Enhanced Input mapping:
-	// 6 is the top-row digit, B is the alternate key. This poll is the only trigger.
+	// B is the MOAB key. This poll is the only trigger.
 	if (!bIsDead && IsLocallyControlled())
 	{
 		if (APlayerController* PC = Cast<APlayerController>(GetController()))
 		{
-			if (PC->WasInputKeyJustPressed(EKeys::Six) || PC->WasInputKeyJustPressed(EKeys::B))
+			if (PC->WasInputKeyJustPressed(EKeys::B))
 			{
 				Input_MOABStarted(FInputActionValue());
 			}
 
-			// Direct weapon slot selection: top-row digits 1..9 and 0 map to slots 0..9.
-			// Key 6 is the MOAB key, so it is not used for weapon selection (slot 5 stays on the wheel / NextWeapon).
+			// F key: enter the nearest free vehicle (exit while driving / flying is polled by APDVehicle).
+			if (PC->WasInputKeyJustPressed(EKeys::F))
+			{
+				APDVehicle::TryEnterNearest(this, PC);
+			}
+
+			// Direct weapon slot selection: top-row digits 1..9 and 0 map to slots 0..9 (all ten).
 			if (WeaponComponent)
 			{
 				static const FKey SlotKeys[10] = { EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine, EKeys::Zero };
 				for (int32 Slot = 0; Slot < 10; ++Slot)
 				{
-					if (Slot == 5)
-					{
-						continue;
-					}
 					if (PC->WasInputKeyJustPressed(SlotKeys[Slot]))
 					{
 						WeaponComponent->SelectWeaponSlot(Slot);
