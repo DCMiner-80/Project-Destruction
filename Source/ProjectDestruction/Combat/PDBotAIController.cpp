@@ -1,0 +1,587 @@
+#include "PDBotAIController.h"
+#include "ProjectDestruction.h"
+#include "Air/PDMOAB.h"
+#include "Air/PDAirSupport.h"
+#include "BehaviorTree/BehaviorTree.h"
+#include "BehaviorTree/BlackboardComponent.h"
+#include "BehaviorTree/BlackboardData.h"
+#include "BehaviorTree/BTCompositeNode.h"
+#include "BehaviorTree/BehaviorTreeComponent.h"
+#include "BehaviorTree/Composites/BTComposite_Selector.h"
+#include "BehaviorTree/Composites/BTComposite_Sequence.h"
+#include "BehaviorTree/Tasks/BTTask_Wait.h"
+#include "BTTask_PDFireAtTarget.h"
+#include "PDHealthComponent.h"
+#include "BTTask_PDSelectStrafePoint.h"
+#include "BTTask_PDStrafeToTarget.h"
+#include "Combat/PDThrowable.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/Pawn.h"
+#include "Kismet/GameplayStatics.h"
+#include "Navigation/PathFollowingComponent.h"
+#include "Perception/AIPerceptionComponent.h"
+#include "Perception/AISenseConfig_Sight.h"
+#include "Perception/AISense_Sight.h"
+#include "UObject/ConstructorHelpers.h"
+
+const FName APDBotAIController::TargetActorKey(TEXT("TargetActor"));
+const FName APDBotAIController::StrafePointKey(TEXT("StrafePoint"));
+const FName APDBotAIController::LastKnownLocationKey(TEXT("LastKnownLocation"));
+
+APDBotAIController::APDBotAIController()
+{
+	// Sight sense. All pawns are registered as stimuli sources by default (bAutoRegisterAllPawnsAsSources).
+	// Bots have no team interface, so they perceive the player as "neutral": enable bDetectNeutrals.
+	SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("SightConfig"));
+	SightConfig->SightRadius = 2500.f;
+	SightConfig->LoseSightRadius = 3000.f;
+	SightConfig->PeripheralVisionAngleDegrees = 75.f;
+	SightConfig->AutoSuccessRangeFromLastSeenLocation = 600.f;
+	SightConfig->DetectionByAffiliation.bDetectEnemies = true;
+	SightConfig->DetectionByAffiliation.bDetectNeutrals = true;
+	SightConfig->DetectionByAffiliation.bDetectFriendlies = false;
+
+	UAIPerceptionComponent* Perception = CreateDefaultSubobject<UAIPerceptionComponent>(TEXT("PDPerceptionComponent"));
+	SetPerceptionComponent(*Perception);
+	Perception->ConfigureSense(*SightConfig);
+	Perception->SetDominantSense(SightConfig->GetSenseImplementation());
+
+	static ConstructorHelpers::FObjectFinder<UBehaviorTree> TreeFinder(TEXT("/Game/PD/AI/BT_PDBot.BT_PDBot"));
+	if (TreeFinder.Succeeded())
+	{
+		BehaviorTreeAsset = TreeFinder.Object;
+	}
+}
+
+void APDBotAIController::BeginPlay()
+{
+	Super::BeginPlay();
+
+	// Bind in BeginPlay, not the constructor: constructor bindings land on the CDO, not on instances.
+	if (UAIPerceptionComponent* Perception = GetPerceptionComponent())
+	{
+		Perception->OnTargetPerceptionUpdated.AddDynamic(this, &APDBotAIController::HandleTargetPerceptionUpdated);
+	}
+}
+
+void APDBotAIController::OnPossess(APawn* InPawn)
+{
+	Super::OnPossess(InPawn);
+
+	// Fresh reaction state for the new pawn.
+	ThreatScanCooldown = 0.f;
+	LastFleeTime = -1000.f;
+	LastDodgeTime = -1000.f;
+	bDodgeToRight = true;
+
+	// Bind the damage delegate of the new pawn's health component (unbind a previous one first).
+	UPDHealthComponent* NewHealth = InPawn ? InPawn->FindComponentByClass<UPDHealthComponent>() : nullptr;
+	if (UPDHealthComponent* OldHealth = BoundHealth.Get())
+	{
+		if (OldHealth != NewHealth)
+		{
+			OldHealth->OnDamaged.RemoveDynamic(this, &APDBotAIController::HandleOwnerDamaged);
+		}
+	}
+	if (NewHealth != nullptr && BoundHealth.Get() != NewHealth)
+	{
+		NewHealth->OnDamaged.AddDynamic(this, &APDBotAIController::HandleOwnerDamaged);
+	}
+	BoundHealth = NewHealth;
+
+	if (BehaviorTreeAsset == nullptr)
+	{
+		UE_LOG(LogPD, Warning, TEXT("APDBotAIController: BehaviorTreeAsset is not set on %s."), *GetNameSafe(this));
+		return;
+	}
+
+	// The generated BT asset stores no graph nodes. Build the runtime nodes on a transient copy
+	// owned by this controller, never on the shared loaded BT_PDBot asset.
+	UBehaviorTree* TreeToRun = BehaviorTreeAsset;
+	if (BehaviorTreeAsset->RootNode == nullptr)
+	{
+		if (RuntimeBehaviorTree == nullptr)
+		{
+			RuntimeBehaviorTree = DuplicateObject<UBehaviorTree>(BehaviorTreeAsset, this);
+			if (RuntimeBehaviorTree == nullptr)
+			{
+				UE_LOG(LogPD, Warning, TEXT("APDBotAIController: could not copy BT_PDBot on %s."), *GetNameSafe(this));
+				return;
+			}
+			RuntimeBehaviorTree->SetFlags(RF_Transient);
+			BuildRuntimeBehaviorTree(RuntimeBehaviorTree);
+		}
+		TreeToRun = RuntimeBehaviorTree;
+	}
+
+	if (TreeToRun == nullptr || !RunBehaviorTree(TreeToRun))
+	{
+		UE_LOG(LogPD, Warning, TEXT("APDBotAIController: RunBehaviorTree failed on %s."), *GetNameSafe(this));
+		return;
+	}
+
+	if (UBlackboardComponent* BlackboardComp = GetBlackboardComponent())
+	{
+		const FVector PawnLocation = InPawn ? InPawn->GetActorLocation() : FVector::ZeroVector;
+		BlackboardComp->SetValueAsObject(TargetActorKey, nullptr);
+		BlackboardComp->SetValueAsVector(StrafePointKey, PawnLocation);
+		BlackboardComp->SetValueAsVector(LastKnownLocationKey, PawnLocation);
+	}
+}
+
+bool APDBotAIController::IsPawnDead() const
+{
+	const APawn* ControlledPawn = GetPawn();
+	if (ControlledPawn == nullptr)
+	{
+		return true;
+	}
+	const UPDHealthComponent* Health = ControlledPawn->FindComponentByClass<UPDHealthComponent>();
+	return Health != nullptr && Health->IsDead();
+}
+
+bool APDBotAIController::StartDirectMove(const FVector& Destination, float InAcceptanceRadius)
+{
+	StopDirectMove();
+
+	APawn* ControlledPawn = GetPawn();
+	UWorld* World = GetWorld();
+	if (ControlledPawn == nullptr || World == nullptr || IsPawnDead())
+	{
+		return false;
+	}
+
+	// Straight steering is a fallback only: validate that the destination is free for the pawn
+	// capsule and that the straight line from the bot is clear of cover, walls and other pawns.
+	float Radius = 0.f;
+	float HalfHeight = 0.f;
+	ControlledPawn->GetSimpleCollisionCylinder(Radius, HalfHeight);
+	const FVector PawnCenter = ControlledPawn->GetActorLocation();
+	const FVector DestinationCenter = Destination + FVector(0.f, 0.f, HalfHeight + 2.f);
+	const FCollisionShape CapsuleShape = FCollisionShape::MakeCapsule(Radius * 0.9f, HalfHeight * 0.9f);
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(PDDirectMoveStart), false, ControlledPawn);
+
+	if (World->OverlapBlockingTestByChannel(DestinationCenter, FQuat::Identity, ECC_Pawn, CapsuleShape, Params))
+	{
+		UE_LOG(LogPD, Verbose, TEXT("APDBotAIController: %s direct move rejected, destination %s is blocked."), *GetNameSafe(this), *Destination.ToCompactString());
+		return false;
+	}
+
+	FHitResult BlockHit;
+	if (World->LineTraceSingleByChannel(BlockHit, PawnCenter, DestinationCenter, ECC_Pawn, Params))
+	{
+		UE_LOG(LogPD, Verbose, TEXT("APDBotAIController: %s direct move rejected, line to %s crosses %s."), *GetNameSafe(this), *Destination.ToCompactString(), *GetNameSafe(BlockHit.GetActor()));
+		return false;
+	}
+
+	DirectMoveDestination = Destination;
+	DirectMoveAcceptanceRadius = FMath::Max(InAcceptanceRadius, 10.f);
+	DirectMoveTimeLeft = 2.5f;
+	bDirectMoving = true;
+	return true;
+}
+
+void APDBotAIController::StopDirectMove()
+{
+	bDirectMoving = false;
+}
+
+void APDBotAIController::OnUnPossess()
+{
+	StopDirectMove();
+	if (UPDHealthComponent* OldHealth = BoundHealth.Get())
+	{
+		OldHealth->OnDamaged.RemoveDynamic(this, &APDBotAIController::HandleOwnerDamaged);
+	}
+	BoundHealth.Reset();
+	Super::OnUnPossess();
+}
+
+void APDBotAIController::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+
+	APawn* ControlledPawn = GetPawn();
+	if (ControlledPawn == nullptr)
+	{
+		StopDirectMove();
+		return;
+	}
+
+	// Dead bots must not request or keep any movement (nav path or direct steer).
+	if (IsPawnDead())
+	{
+		StopDirectMove();
+		if (UPathFollowingComponent* PathFollowing = GetPathFollowingComponent())
+		{
+			if (PathFollowing->GetStatus() != EPathFollowingStatus::Idle)
+			{
+				StopMovement();
+			}
+		}
+		return;
+	}
+
+	// React to threats (short-fuse throwables, incoming MOAB bombers) before any other movement logic.
+	UpdateThreatReaction(ControlledPawn, DeltaSeconds);
+
+	// No target yet: walk the navmesh toward the player until sight (25 m + line of sight) picks them up.
+	// While TargetActor is null the behavior tree tasks do not move the pawn, so this path does not fight them.
+	if (!IsValid(GetTargetActor()))
+	{
+		SeekRetryTime -= DeltaSeconds;
+		UPathFollowingComponent* SeekPath = GetPathFollowingComponent();
+		const UWorld* SeekWorld = GetWorld();
+		const float SeekNow = SeekWorld ? SeekWorld->GetTimeSeconds() : 0.f;
+		// Do not overwrite a fresh flee / dodge order (throwable, incoming MOAB, damage dodge) with a seek move.
+		const bool bFleeing = (SeekNow - LastFleeTime) < 1.0f;
+		if (!bFleeing && SeekRetryTime <= 0.f && (SeekPath == nullptr || SeekPath->GetStatus() == EPathFollowingStatus::Idle))
+		{
+			SeekRetryTime = 0.75f;
+			if (const APawn* PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0))
+			{
+				const UPDHealthComponent* PlayerHealth = PlayerPawn->FindComponentByClass<UPDHealthComponent>();
+				if (PlayerHealth == nullptr || !PlayerHealth->IsDead())
+				{
+					const EPathFollowingRequestResult::Type SeekResult = MoveToLocation(PlayerPawn->GetActorLocation(), 150.f, true, true, false, true, nullptr, true);
+					UE_LOG(LogPD, Verbose, TEXT("PDBotAIController: %s seeking player, MoveToLocation result=%d."), *GetName(), static_cast<int32>(SeekResult));
+					// Navmesh broken by destruction: steer straight at the player instead.
+					if (SeekResult == EPathFollowingRequestResult::Failed)
+					{
+						StartDirectMove(PlayerPawn->GetActorLocation(), 150.f);
+					}
+				}
+			}
+		}
+	}
+
+	if (!bDirectMoving)
+	{
+		return;
+	}
+
+	DirectMoveTimeLeft -= DeltaSeconds;
+	if (DirectMoveTimeLeft <= 0.f)
+	{
+		StopDirectMove();
+		return;
+	}
+
+	FVector ToGoal = DirectMoveDestination - ControlledPawn->GetActorLocation();
+	ToGoal.Z = 0.f;
+	if (static_cast<float>(ToGoal.SizeSquared()) <= DirectMoveAcceptanceRadius * DirectMoveAcceptanceRadius)
+	{
+		StopDirectMove();
+		return;
+	}
+
+	// Stop steering when the straight line to the destination becomes blocked (cover, wall, another pawn).
+	if (const UWorld* World = GetWorld())
+	{
+		float Radius = 0.f;
+		float HalfHeight = 0.f;
+		ControlledPawn->GetSimpleCollisionCylinder(Radius, HalfHeight);
+		const FVector DestinationCenter = DirectMoveDestination + FVector(0.f, 0.f, HalfHeight + 2.f);
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(PDDirectMoveTick), false, ControlledPawn);
+		FHitResult BlockHit;
+		if (World->LineTraceSingleByChannel(BlockHit, ControlledPawn->GetActorLocation(), DestinationCenter, ECC_Pawn, Params))
+		{
+			StopDirectMove();
+			return;
+		}
+	}
+
+	ControlledPawn->AddMovementInput(ToGoal.GetSafeNormal(), 1.f);
+}
+
+void APDBotAIController::BuildRuntimeBehaviorTree(UBehaviorTree* Tree)
+{
+	if (Tree == nullptr || Tree->RootNode != nullptr)
+	{
+		return;
+	}
+
+	if (Tree->BlackboardAsset == nullptr)
+	{
+		Tree->BlackboardAsset = LoadObject<UBlackboardData>(nullptr, TEXT("/Game/PD/AI/BB_PDBot.BB_PDBot"));
+	}
+
+	auto AddTaskChild = [](UBTCompositeNode* Parent, UBTTaskNode* Task)
+	{
+		FBTCompositeChild Child;
+		Child.ChildTask = Task;
+		Parent->Children.Add(Child);
+	};
+
+	UBTComposite_Selector* Root = NewObject<UBTComposite_Selector>(Tree, TEXT("PDRuntimeRoot"));
+	Root->NodeName = TEXT("PD Bot Root");
+
+	// Main loop: pick a strafe point, move to it, fire a burst, pause.
+	UBTComposite_Sequence* MainLoop = NewObject<UBTComposite_Sequence>(Tree, TEXT("PDMainLoop"));
+	MainLoop->NodeName = TEXT("PD Strafe And Fire");
+	UBTTask_PDSelectStrafePoint* SelectTask = NewObject<UBTTask_PDSelectStrafePoint>(Tree, TEXT("PDSelectStrafePoint"));
+	UBTTask_PDStrafeToTarget* StrafeTask = NewObject<UBTTask_PDStrafeToTarget>(Tree, TEXT("PDStrafeToTarget"));
+	FireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTarget"));
+	UBTTask_Wait* PauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPause"));
+	PauseTask->WaitTime = 0.5f;
+	AddTaskChild(MainLoop, SelectTask);
+	AddTaskChild(MainLoop, StrafeTask);
+	AddTaskChild(MainLoop, FireTask);
+	AddTaskChild(MainLoop, PauseTask);
+
+	// Fallback when strafing is not possible (for example no nav path): fire in place, then pause.
+	UBTComposite_Sequence* FireLoop = NewObject<UBTComposite_Sequence>(Tree, TEXT("PDFireLoop"));
+	FireLoop->NodeName = TEXT("PD Fire In Place");
+	FallbackFireTask = NewObject<UBTTask_PDFireAtTarget>(Tree, TEXT("PDFireAtTargetFallback"));
+	UBTTask_Wait* FallbackPauseTask = NewObject<UBTTask_Wait>(Tree, TEXT("PDBotPauseFallback"));
+	FallbackPauseTask->WaitTime = 0.5f;
+	AddTaskChild(FireLoop, FallbackFireTask);
+	AddTaskChild(FireLoop, FallbackPauseTask);
+
+	FBTCompositeChild MainChild;
+	MainChild.ChildComposite = MainLoop;
+	Root->Children.Add(MainChild);
+	FBTCompositeChild FireChild;
+	FireChild.ChildComposite = FireLoop;
+	Root->Children.Add(FireChild);
+
+	Tree->RootNode = Root;
+	ApplyArchetypeToTasks();
+	UE_LOG(LogPD, Log, TEXT("APDBotAIController: built transient runtime behavior tree copy for %s."), *GetNameSafe(this));
+}
+
+void APDBotAIController::SetTargetActor(AActor* NewTarget)
+{
+	UBlackboardComponent* BlackboardComp = GetBlackboardComponent();
+	if (BlackboardComp == nullptr)
+	{
+		return;
+	}
+
+	BlackboardComp->SetValueAsObject(TargetActorKey, NewTarget);
+
+	if (IsValid(NewTarget))
+	{
+		BlackboardComp->SetValueAsVector(LastKnownLocationKey, NewTarget->GetActorLocation());
+	}
+}
+
+AActor* APDBotAIController::GetTargetActor()
+{
+	UBlackboardComponent* BlackboardComp = GetBlackboardComponent();
+	return BlackboardComp ? Cast<AActor>(BlackboardComp->GetValueAsObject(TargetActorKey)) : nullptr;
+}
+
+void APDBotAIController::ConfigureArchetype(int32 InArchetypeIndex)
+{
+	ArchetypeIndex = ((InArchetypeIndex % 4) + 4) % 4;
+
+	ArchetypeDamage = 12.f;
+	ArchetypeShots = 3;
+	ArchetypeInterval = 0.16f;
+	ArchetypeRange = 5000.f;
+	const TCHAR* ArchetypeName = TEXT("Rifle");
+	switch (ArchetypeIndex)
+	{
+	case 1:
+		ArchetypeDamage = 8.f; ArchetypeShots = 5; ArchetypeInterval = 0.09f; ArchetypeRange = 3800.f; ArchetypeName = TEXT("SMG");
+		break;
+	case 2:
+		ArchetypeDamage = 10.f; ArchetypeShots = 6; ArchetypeInterval = 0.11f; ArchetypeRange = 5200.f; ArchetypeName = TEXT("LMG");
+		break;
+	case 3:
+		ArchetypeDamage = 30.f; ArchetypeShots = 1; ArchetypeInterval = 0.6f; ArchetypeRange = 8000.f; ArchetypeName = TEXT("Sniper");
+		break;
+	default:
+		break;
+	}
+
+	// If possession has not built the runtime tree yet, BuildRuntimeBehaviorTree applies the profile later.
+	const int32 TasksUpdated = ApplyArchetypeToTasks();
+	UE_LOG(LogPD, Log, TEXT("PDBotAIController: %s archetype %d (%s) dmg=%.0f shots=%d interval=%.2f range=%.0f tasks=%d"),
+		*GetNameSafe(this), ArchetypeIndex, ArchetypeName, ArchetypeDamage, ArchetypeShots, ArchetypeInterval, ArchetypeRange, TasksUpdated);
+}
+
+int32 APDBotAIController::ApplyArchetypeToTasks()
+{
+	int32 Updated = 0;
+	UBTTask_PDFireAtTarget* Tasks[2] = { FireTask.Get(), FallbackFireTask.Get() };
+	for (UBTTask_PDFireAtTarget* Task : Tasks)
+	{
+		if (Task != nullptr)
+		{
+			Task->FireDamage = ArchetypeDamage;
+			Task->BurstShots = ArchetypeShots;
+			Task->FireInterval = ArchetypeInterval;
+			Task->MaxRange = ArchetypeRange;
+			++Updated;
+		}
+	}
+	return Updated;
+}
+
+float APDBotAIController::GetBotAimSpreadDegrees() const
+{
+	return ArchetypeIndex == 3 ? 0.4f : 1.4f;
+}
+
+void APDBotAIController::HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal)
+{
+	if (bLethal || DamageAmount <= 0.f)
+	{
+		return;
+	}
+	StartDodge();
+}
+
+bool APDBotAIController::IssueFleeMove(const FVector& Destination)
+{
+	if (GetPawn() == nullptr)
+	{
+		return false;
+	}
+	const EPathFollowingRequestResult::Type Result = MoveToLocation(Destination, 50.f, true, true, false, true, nullptr, true);
+	if (Result == EPathFollowingRequestResult::RequestSuccessful)
+	{
+		return true;
+	}
+	if (Result == EPathFollowingRequestResult::Failed)
+	{
+		return StartDirectMove(Destination, 150.f);
+	}
+	return false;
+}
+
+void APDBotAIController::StartDodge()
+{
+	UWorld* World = GetWorld();
+	APawn* ControlledPawn = GetPawn();
+	if (World == nullptr || ControlledPawn == nullptr || IsPawnDead())
+	{
+		return;
+	}
+	const float Now = World->GetTimeSeconds();
+	if (Now - LastDodgeTime < 0.6f || Now - LastFleeTime < 0.2f)
+	{
+		return;
+	}
+	const FVector Side = ControlledPawn->GetActorRightVector() * (bDodgeToRight ? 1.f : -1.f);
+	const FVector Destination = ControlledPawn->GetActorLocation() + Side * 350.f;
+	if (IssueFleeMove(Destination))
+	{
+		LastDodgeTime = Now;
+		bDodgeToRight = !bDodgeToRight;
+		UE_LOG(LogPD, Verbose, TEXT("PDBotAIController: %s dodging after damage."), *GetName());
+	}
+}
+
+void APDBotAIController::UpdateThreatReaction(APawn* ControlledPawn, float DeltaSeconds)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || ControlledPawn == nullptr)
+	{
+		return;
+	}
+	ThreatScanCooldown -= DeltaSeconds;
+	if (ThreatScanCooldown > 0.f)
+	{
+		return;
+	}
+	ThreatScanCooldown = 0.45f;
+
+	const float Now = World->GetTimeSeconds();
+	if (Now - LastFleeTime < 0.9f)
+	{
+		return;
+	}
+	const FVector PawnLocation = ControlledPawn->GetActorLocation();
+
+	// 1. Live throwable with a short fuse: run away from it.
+	for (TActorIterator<APDThrowable> It(World); It; ++It)
+	{
+		const APDThrowable* Throwable = *It;
+		if (!IsValid(Throwable) || Throwable->GetFuseRemaining() > 2.0f)
+		{
+			continue;
+		}
+		const FVector ThrowableLocation = Throwable->GetActorLocation();
+		const FVector ToThrowable = ThrowableLocation - PawnLocation;
+		if (ToThrowable.SizeSquared2D() > FMath::Square(900.f))
+		{
+			continue;
+		}
+		const FVector Away = (-ToThrowable).GetSafeNormal2D();
+		const FVector Destination = PawnLocation + (Away.IsNearlyZero() ? FVector::ForwardVector : Away) * 800.f;
+		if (IssueFleeMove(Destination))
+		{
+			LastFleeTime = Now;
+			UE_LOG(LogPD, Verbose, TEXT("PDBotAIController: %s fleeing throwable at (%.0f,%.0f,%.0f)."), *GetName(), ThrowableLocation.X, ThrowableLocation.Y, ThrowableLocation.Z);
+		}
+		return;
+	}
+
+	// 2. Incoming MOAB bomber: leave the blast circle plus a safety margin.
+	const float SafeRadius = APDMOAB::MOABBlastRadius + 400.f;
+	for (TActorIterator<APDAirSupport> It(World); It; ++It)
+	{
+		const APDAirSupport* Bomber = *It;
+		if (!IsValid(Bomber) || Bomber->HasDroppedMOAB())
+		{
+			continue;
+		}
+		const FVector BomberTarget = Bomber->GetTargetPoint();
+		const FVector FromTarget = PawnLocation - BomberTarget;
+		if (FromTarget.SizeSquared2D() > FMath::Square(SafeRadius))
+		{
+			continue;
+		}
+		const FVector Away = FromTarget.GetSafeNormal2D();
+		const FVector Destination = BomberTarget + (Away.IsNearlyZero() ? FVector::ForwardVector : Away) * (APDMOAB::MOABBlastRadius + 700.f);
+		if (IssueFleeMove(Destination))
+		{
+			LastFleeTime = Now;
+			UE_LOG(LogPD, Verbose, TEXT("PDBotAIController: %s fleeing incoming MOAB at (%.0f,%.0f,%.0f)."), *GetName(), BomberTarget.X, BomberTarget.Y, BomberTarget.Z);
+		}
+		return;
+	}
+}
+
+void APDBotAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus)
+{
+	if (!IsValid(Actor) || Actor == GetPawn())
+	{
+		return;
+	}
+
+	if (bOnlyTargetPlayerPawns)
+	{
+		const APawn* SensedPawn = Cast<APawn>(Actor);
+		if (SensedPawn == nullptr || !SensedPawn->IsPlayerControlled())
+		{
+			return;
+		}
+	}
+
+	UBlackboardComponent* BlackboardComp = GetBlackboardComponent();
+	if (BlackboardComp == nullptr)
+	{
+		return;
+	}
+
+	if (Stimulus.WasSuccessfullySensed())
+	{
+		BlackboardComp->SetValueAsObject(TargetActorKey, Actor);
+		BlackboardComp->SetValueAsVector(LastKnownLocationKey, Actor->GetActorLocation());
+	}
+	else
+	{
+		BlackboardComp->SetValueAsVector(LastKnownLocationKey, Stimulus.StimulusLocation);
+
+		// Only drop the target if the lost actor is the current target.
+		if (BlackboardComp->GetValueAsObject(TargetActorKey) == Actor)
+		{
+			BlackboardComp->SetValueAsObject(TargetActorKey, nullptr);
+		}
+	}
+}

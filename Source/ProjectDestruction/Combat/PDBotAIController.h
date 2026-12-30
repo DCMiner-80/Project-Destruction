@@ -1,0 +1,179 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "AIController.h"
+#include "Perception/AIPerceptionTypes.h"
+#include "PDBotAIController.generated.h"
+
+class UBehaviorTree;
+class UAISenseConfig_Sight;
+class UBTTask_PDFireAtTarget;
+class UPDHealthComponent;
+
+/**
+ * Strafing TTK test bot controller.
+ * Runs BehaviorTreeAsset on possession and feeds three Blackboard keys:
+ *   TargetActor (Object), StrafePoint (Vector), LastKnownLocation (Vector).
+ * The names below must match the Blackboard asset created in the Editor.
+ *
+ * Combat profiles (ConfigureArchetype, index % 4): 0 Rifle, 1 SMG, 2 LMG, 3 Sniper.
+ * Threat reaction: flees short-fuse throwables and incoming MOAB bombers, dodges sideways after damage.
+ */
+UCLASS()
+class PROJECTDESTRUCTION_API APDBotAIController : public AAIController
+{
+	GENERATED_BODY()
+
+public:
+	APDBotAIController();
+
+	/** Blackboard key: sensed target actor (Object). */
+	static const FName TargetActorKey;
+
+	/** Blackboard key: next strafe destination (Vector). */
+	static const FName StrafePointKey;
+
+	/** Blackboard key: last known location of the target (Vector). */
+	static const FName LastKnownLocationKey;
+
+	/**
+	 * Straight-line strafe move used only when no nav path is available (steers the pawn every tick).
+	 * The destination capsule and the straight line from the pawn must be clear, otherwise the
+	 * move is rejected and false is returned.
+	 */
+	bool StartDirectMove(const FVector& Destination, float InAcceptanceRadius);
+
+	/** Stops the straight-line strafe move. */
+	void StopDirectMove();
+
+	/**
+	 * Applies a combat profile to the runtime fire tasks (both the main and the fallback task):
+	 * 0 Rifle (12 dmg, 3 shots, 0.16 s, 5000), 1 SMG (8, 5, 0.09, 3800), 2 LMG (10, 6, 0.11, 5200),
+	 * 3 Sniper (30, 1, 0.6, 8000). Values are clamped to 0..3 by modulo.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "PD|AI")
+	void ConfigureArchetype(int32 InArchetypeIndex);
+
+	/** Random cone half-angle in degrees added to every bot shot (Sniper 0.4, all others 1.4). */
+	UFUNCTION(BlueprintPure, Category = "PD|AI")
+	float GetBotAimSpreadDegrees() const;
+
+	/** Active archetype index (0 Rifle, 1 SMG, 2 LMG, 3 Sniper). */
+	UFUNCTION(BlueprintPure, Category = "PD|AI")
+	int32 GetArchetypeIndex() const { return ArchetypeIndex; }
+
+	//~ Begin AAIController
+	virtual void BeginPlay() override;
+	virtual void OnPossess(APawn* InPawn) override;
+	virtual void OnUnPossess() override;
+	virtual void Tick(float DeltaSeconds) override;
+	//~ End AAIController
+
+	/** Writes TargetActor and LastKnownLocation to the Blackboard. Pass null to clear the target. */
+	UFUNCTION(BlueprintCallable, Category = "PD|AI")
+	void SetTargetActor(AActor* NewTarget);
+
+	/** Reads TargetActor from the Blackboard. */
+	UFUNCTION(BlueprintPure, Category = "PD|AI")
+	AActor* GetTargetActor();
+
+	/** Behavior tree started on possession. Must reference a Blackboard asset with the three keys above. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|AI")
+	TObjectPtr<UBehaviorTree> BehaviorTreeAsset;
+
+	/** Sight sense configuration created in the constructor. Tune radius and angle per bot class. */
+	UPROPERTY(EditDefaultsOnly, Category = "PD|AI")
+	TObjectPtr<UAISenseConfig_Sight> SightConfig;
+
+	/** When true, only player-controlled pawns are accepted as targets (bots do not shoot each other). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|AI")
+	bool bOnlyTargetPlayerPawns = true;
+
+protected:
+	/** Perception callback: acquires / drops the target and keeps LastKnownLocation fresh. */
+	UFUNCTION()
+	void HandleTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus);
+
+	/** Health callback on the controlled pawn: starts a sideways dodge after non-lethal damage. */
+	UFUNCTION()
+	void HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal);
+
+private:
+	/** True when the controlled pawn is missing or dead. Dead bots must not request moves. */
+	bool IsPawnDead() const;
+
+	/** Flee/dodge scan (throwables, bombers), rate-limited by ThreatScanCooldown. */
+	void UpdateThreatReaction(APawn* ControlledPawn, float DeltaSeconds);
+
+	/** Issues a move to Destination: MoveToLocation first, straight-line fallback when the path fails. */
+	bool IssueFleeMove(const FVector& Destination);
+
+	/** Sideways dodge after damage (at most one per 0.6 s, not right after a flee order). */
+	void StartDodge();
+
+	/** Cooldown (seconds) between two seek move requests while the bot has no target. */
+	float SeekRetryTime = 0.f;
+
+	/** True while the controller steers the pawn straight to DirectMoveDestination. */
+	bool bDirectMoving = false;
+
+	/** Destination of the straight-line strafe move. */
+	FVector DirectMoveDestination = FVector::ZeroVector;
+
+	/** Distance (cm) at which the straight-line move stops. */
+	float DirectMoveAcceptanceRadius = 60.f;
+
+	/** Safety timeout (seconds) for the straight-line move. */
+	float DirectMoveTimeLeft = 0.f;
+
+	// ------------------------------------------------------------------ Archetype
+
+	/** Combat profile index (0 Rifle, 1 SMG, 2 LMG, 3 Sniper). */
+	int32 ArchetypeIndex = 0;
+
+	// Archetype profile numbers, stored here so they can be applied whenever the fire tasks exist.
+	float ArchetypeDamage = 12.f;
+	int32 ArchetypeShots = 3;
+	float ArchetypeInterval = 0.16f;
+	float ArchetypeRange = 5000.f;
+
+	/** Copies the stored archetype profile into FireTask and FallbackFireTask (when present). Returns the number of tasks updated. */
+	int32 ApplyArchetypeToTasks();
+
+	/** Runtime fire tasks created by BuildRuntimeBehaviorTree (null when a real BT asset has nodes). */
+	UPROPERTY(Transient)
+	TObjectPtr<UBTTask_PDFireAtTarget> FireTask;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UBTTask_PDFireAtTarget> FallbackFireTask;
+
+	// ------------------------------------------------------------------ Threat reaction
+
+	/** Seconds until the next throwable / bomber scan. */
+	float ThreatScanCooldown = 0.f;
+
+	/** World time of the last flee order (one flee order per 0.9 s). */
+	float LastFleeTime = -1000.f;
+
+	/** World time of the last damage dodge (one dodge per 0.6 s). */
+	float LastDodgeTime = -1000.f;
+
+	/** Alternates the dodge side left / right. */
+	bool bDodgeToRight = true;
+
+	/** Health component the damage delegate is currently bound to. */
+	TWeakObjectPtr<UPDHealthComponent> BoundHealth;
+
+	/**
+	 * Transient per-controller copy of the tree. The loaded BT_PDBot asset stays untouched.
+	 * The generated BT content asset has no graph nodes, so the controller fills this copy at runtime.
+	 */
+	UPROPERTY(Transient)
+	TObjectPtr<UBehaviorTree> RuntimeBehaviorTree;
+
+	/**
+	 * Fills the empty transient tree copy with a runtime tree: a root selector of
+	 * SelectStrafePoint -> StrafeToTarget -> FireAtTarget -> Wait, and a fire-in-place fallback.
+	 */
+	void BuildRuntimeBehaviorTree(UBehaviorTree* Tree);
+};
