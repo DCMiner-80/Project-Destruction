@@ -26,6 +26,11 @@ struct FPDBulletParams
 	/** Maximum travel distance in cm. */
 	float MaxRange = 15000.f;
 
+	/** Full damage up to this distance (cm); then damage falls linearly to MinDamageFraction at FalloffEnd. */
+	float FalloffStart = 3000.f;
+	float FalloffEnd = 12000.f;
+	float MinDamageFraction = 0.55f;
+
 	/** 1 = full gravity (grenade launcher), 0 = flat trajectory. */
 	float GravityScale = 0.f;
 

@@ -97,6 +97,22 @@ struct FPDWeaponConfig
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Ballistics")
 	float MaxRange = 15000.f;
 
+	/** Full damage up to this distance (cm). Beyond it the bullet loses energy. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Ballistics", meta = (ClampMin = "0.0"))
+	float DamageFalloffStart = 3500.f;
+
+	/** Distance (cm) where bullet damage has fallen to MinDamageFraction of full damage. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Ballistics", meta = (ClampMin = "0.0"))
+	float DamageFalloffEnd = 12000.f;
+
+	/** Remaining damage multiplier at DamageFalloffEnd and beyond (0..1). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Ballistics", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float MinDamageFraction = 0.55f;
+
+	/** Gunshot sound family: selects the gunshot wave played on every shot. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Feel")
+	EPDWeaponSoundClass SoundClass = EPDWeaponSoundClass::Rifle;
+
 	/** Number of hitscan traces per trigger pull (shotgun pellets). 1 = one bullet. Projectile weapons always fire one projectile. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Weapons|Ballistics", meta = (ClampMin = "1", ClampMax = "32"))
 	int32 PelletCount = 1;

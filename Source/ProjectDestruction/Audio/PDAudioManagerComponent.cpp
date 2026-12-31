@@ -1,6 +1,7 @@
 #include "Audio/PDAudioManagerComponent.h"
 
 #include "Engine/World.h"
+#include "ProjectDestruction.h"
 #include "GameFramework/Actor.h"
 #include "Kismet/GameplayStatics.h"
 #include "Sound/SoundAttenuation.h"
@@ -14,8 +15,25 @@ namespace
 	constexpr float PDFootstepVolumeSprint = 1.3f;
 	constexpr float PDFootstepPitchSprint = 1.08f;
 	constexpr float PDShellCasingVolume = 0.8f;
-	constexpr float PDGunfireVolumeFirstPerson = 1.15f;
-	constexpr float PDGunfireVolumeThirdPerson = 0.9f;
+	constexpr float PDGunfireVolumeFirstPerson = 1.05f;
+	constexpr float PDGunfireVolumeThirdPerson = 0.85f;
+
+	/** Maps a weapon sound class to its gunfire cue. */
+	EPDAudioCue GunfireCueForClass(EPDWeaponSoundClass SoundClass)
+	{
+		switch (SoundClass)
+		{
+		case EPDWeaponSoundClass::Pistol: return EPDAudioCue::GunfirePistol;
+		case EPDWeaponSoundClass::Magnum: return EPDAudioCue::GunfireMagnum;
+		case EPDWeaponSoundClass::SMG: return EPDAudioCue::GunfireSMG;
+		case EPDWeaponSoundClass::Shotgun: return EPDAudioCue::GunfireShotgun;
+		case EPDWeaponSoundClass::LMG: return EPDAudioCue::GunfireLMG;
+		case EPDWeaponSoundClass::Sniper: return EPDAudioCue::GunfireSniper;
+		case EPDWeaponSoundClass::Launcher: return EPDAudioCue::GunfireLauncher;
+		case EPDWeaponSoundClass::Rifle:
+		default: return EPDAudioCue::GunfireRifle;
+		}
+	}
 	constexpr float PDMaxLandingSpeed = 900.f;
 
 	// Shared 3D falloff: full volume inside the sphere radius, then linear fade to silence over the falloff distance.
@@ -82,7 +100,15 @@ void UPDAudioManagerComponent::BeginPlay()
 		AddDefaultCue(CueSettings, EPDAudioCue::Footstep, TEXT("/Game/PD/Audio/SC_Footstep.SC_Footstep"), 0.8f, 0.95f, 1.05f, 0.05f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Land, TEXT("/Game/PD/Audio/SC_Land.SC_Land"), 1.0f, 0.95f, 1.05f, 0.05f);
 		AddDefaultCue(CueSettings, EPDAudioCue::ShellCasing, TEXT("/Game/PD/Audio/SC_ShellCasing.SC_ShellCasing"), 0.7f, 0.95f, 1.1f, 0.02f);
-		AddDefaultCue(CueSettings, EPDAudioCue::Gunfire, TEXT("/Game/PD/Audio/SC_Gunfire.SC_Gunfire"), 1.0f, 0.97f, 1.03f, 0.02f);
+		// Per-weapon-class gunshots: waves imported under /Game/PD/Audio (see Tools/pd_audio.py).
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfirePistol, TEXT("/Game/PD/Audio/SW_GunfirePistol.SW_GunfirePistol"), 0.95f, 0.97f, 1.04f, 0.03f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireMagnum, TEXT("/Game/PD/Audio/SW_GunfireMagnum.SW_GunfireMagnum"), 1.15f, 0.97f, 1.03f, 0.03f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireSMG, TEXT("/Game/PD/Audio/SW_GunfireSMG.SW_GunfireSMG"), 0.85f, 0.97f, 1.04f, 0.025f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireShotgun, TEXT("/Game/PD/Audio/SW_GunfireShotgun.SW_GunfireShotgun"), 1.20f, 0.97f, 1.03f, 0.04f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireRifle, TEXT("/Game/PD/Audio/SW_GunfireRifle.SW_GunfireRifle"), 1.0f, 0.97f, 1.03f, 0.03f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireLMG, TEXT("/Game/PD/Audio/SW_GunfireLMG.SW_GunfireLMG"), 1.10f, 0.97f, 1.03f, 0.03f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireSniper, TEXT("/Game/PD/Audio/SW_GunfireSniper.SW_GunfireSniper"), 1.25f, 0.98f, 1.02f, 0.05f);
+		AddDefaultCue(CueSettings, EPDAudioCue::GunfireLauncher, TEXT("/Game/PD/Audio/SW_GunfireLauncher.SW_GunfireLauncher"), 1.30f, 0.97f, 1.03f, 0.05f);
 		AddDefaultCue(CueSettings, EPDAudioCue::HeadshotChime, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 0.9f, 0.98f, 1.02f, 0.02f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Reload, TEXT("/Game/PD/Audio/SC_Reload.SC_Reload"), 0.9f, 0.97f, 1.03f, 0.05f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Slide, TEXT("/Game/PD/Audio/SC_Slide.SC_Slide"), 0.9f, 0.97f, 1.03f, 0.1f);
@@ -92,6 +118,7 @@ void UPDAudioManagerComponent::BeginPlay()
 		AddDefaultCue(CueSettings, EPDAudioCue::WaveStart, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 0.72f, 0.78f, 0.2f);
 		AddDefaultCue(CueSettings, EPDAudioCue::WaveClear, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 1.28f, 1.34f, 0.2f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Pickup, TEXT("/Game/PD/Audio/SC_Reload.SC_Reload"), 0.9f, 1.2f, 1.3f, 0.1f);
+		UE_LOG(LogPD, Verbose, TEXT("PDAudio: default cue table entries=%d"), CueSettings.Num());
 	}
 }
 
@@ -148,10 +175,11 @@ void UPDAudioManagerComponent::PlayShellCasing(FVector Location)
 	PlayCue(EPDAudioCue::ShellCasing, Location, PDShellCasingVolume, 1.f);
 }
 
-void UPDAudioManagerComponent::PlayGunfire(FVector Location, bool bFirstPerson)
+void UPDAudioManagerComponent::PlayGunfire(FVector Location, bool bFirstPerson, EPDWeaponSoundClass SoundClass)
 {
+	UE_LOG(LogPD, Verbose, TEXT("PDAudio: gunfire class=%d firstPerson=%d"), static_cast<int32>(SoundClass), bFirstPerson ? 1 : 0);
 	PlayCue(
-		EPDAudioCue::Gunfire,
+		GunfireCueForClass(SoundClass),
 		Location,
 		bFirstPerson ? PDGunfireVolumeFirstPerson : PDGunfireVolumeThirdPerson,
 		1.f);

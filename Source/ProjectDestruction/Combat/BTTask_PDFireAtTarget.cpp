@@ -1,5 +1,6 @@
 #include "BTTask_PDFireAtTarget.h"
 #include "ProjectDestruction.h"
+#include "Audio/PDAudioManagerComponent.h"
 #include "PDBotAIController.h"
 #include "PDCoreTypes.h"
 #include "Combat/PDHealthComponent.h"
@@ -235,6 +236,10 @@ EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent&
 	BulletParams.Damage = FireDamage;
 	BulletParams.Speed = 38000.f;
 	BulletParams.MaxRange = MaxRange;
+	// Rifle-type falloff for bot fire: smaller drop than player rifles because MaxRange is 50 m.
+	BulletParams.FalloffStart = 1500.f;
+	BulletParams.FalloffEnd = MaxRange;
+	BulletParams.MinDamageFraction = 0.55f;
 	BulletParams.TracerScale = 0.85f;
 	BulletParams.TracerColor = FLinearColor(1.f, 0.45f, 0.2f, 1.f);
 	BulletParams.ImpactColor = FLinearColor(1.f, 0.5f, 0.2f, 1.f);
@@ -244,6 +249,12 @@ EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent&
 	if (APDBullet* Bullet = World->SpawnActor<APDBullet>(APDBullet::StaticClass(), Start, ShotDirection.Rotation(), SpawnParams))
 	{
 		Bullet->InitializeBullet(BulletParams, ShotDirection, Pawn, AIController, nullptr);
+	}
+
+	// Gunshot sound: spatial, through the bot's own audio manager (every character has one).
+	if (UPDAudioManagerComponent* Audio = Pawn->FindComponentByClass<UPDAudioManagerComponent>())
+	{
+		Audio->PlayGunfire(Start, false, EPDWeaponSoundClass::Rifle);
 	}
 
 	UE_LOG(LogPD, Verbose, TEXT("BTTask_PDFireAtTarget: %s fired a bullet toward %s"), *Pawn->GetName(), *Target->GetName());

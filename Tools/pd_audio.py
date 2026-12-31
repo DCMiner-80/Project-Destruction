@@ -1,9 +1,11 @@
-"""Host Python (numpy + wave): synthesize the 8 gameplay placeholder sounds for Project Destruction.
+"""Host Python (numpy + wave): synthesize the gameplay sounds for Project Destruction.
 
-Writes 44.1 kHz, 16-bit mono WAVs to Tools/audio_src/SW_<Name>.wav, one per existing SoundWave
-asset under /Game/PD/Audio (SW_Footstep, SW_Land, SW_Gunfire, SW_Reload, SW_Slide, SW_Mantle,
-SW_ShellCasing, SW_HeadshotChime). Run Tools/pd_audio_import.py afterwards to import them over
-the existing waves; the existing SoundCues (SC_*) keep pointing at the same wave paths.
+Writes 44.1 kHz, 16-bit mono WAVs to Tools/audio_src/SW_<Name>.wav, one per SoundWave asset
+under /Game/PD/Audio. Gunfire has one layered gunshot wave per weapon sound class:
+GunfirePistol, GunfireMagnum, GunfireSMG, GunfireShotgun, GunfireRifle, GunfireLMG,
+GunfireSniper, GunfireLauncher. The other waves (Footstep, Land, ShellCasing, Reload, Slide,
+Mantle, HeadshotChime, CarEngine, PlaneEngine) are unchanged in name. Run Tools/pd_audio_import.py afterwards to import them
+over the existing waves; the existing SoundCues (SC_*) keep pointing at the same wave paths.
 
     python Tools/pd_audio.py
 """
@@ -62,18 +64,148 @@ def smooth_gate(n, sr=SR, rise=0.003, fall=0.01):
 
 # ------------------------------------------------------------------ sounds
 
-def gunfire():
-    """Punchy rifle shot: sharp crack, low thump, mid punch and a short noisy room tail."""
-    n = int(SR * 0.45)
-    t = t_axis(n)
-    rng = np.random.default_rng(7)
-    w = rng.standard_normal(n)
-    crack = highpass(w, 5) * np.exp(-t / 0.010) * 0.95
-    punch = bandpass(rng.standard_normal(n), 12, 60) * np.exp(-t / 0.045) * 2.6
-    thump = sweep(t, 165.0, 50.0, 0.032) * np.exp(-t / 0.075) * 1.0
-    tail = lowpass(rng.standard_normal(n), 110) * np.exp(-np.maximum(t - 0.012, 0.0) / 0.13)
-    tail *= (t >= 0.012) * 0.38
-    return crack + punch * 0.7 + thump + tail
+def fft_band(x, lo, hi, order=2):
+    """Zero-phase band filter: smooth Butterworth-shaped magnitude in the frequency domain (Hz)."""
+    n = len(x)
+    spec = np.fft.rfft(x)
+    f = np.fft.rfftfreq(n, 1.0 / SR)
+    g = np.ones_like(f)
+    if lo > 0.0:
+        g *= 1.0 / np.sqrt(1.0 + (lo / np.maximum(f, 1e-3)) ** (2 * order))
+    if hi > 0.0:
+        g *= 1.0 / np.sqrt(1.0 + (f / hi) ** (2 * order))
+    return np.fft.irfft(spec * g, n)
+
+
+def add_noise(mix, rng, at, lo, hi, tau, gain, attack=0.0):
+    """Adds a band-limited noise burst at 'at' seconds: fast attack, exponential decay tau."""
+    i = int(at * SR)
+    m = len(mix) - i
+    if m <= 0 or gain <= 0.0:
+        return
+    tt = t_axis(m)
+    sig = fft_band(rng.standard_normal(m), lo, hi) * np.exp(-tt / tau)
+    if attack > 0.0:
+        sig *= np.clip(tt / attack, 0.0, 1.0)
+    mix[i:] += sig * gain
+
+
+def add_tone(mix, at, f0, f1, sweep_tau, tau, gain, attack=0.002):
+    """Adds a falling low-frequency pressure wave (sine sweep f0 -> f1) at 'at' seconds."""
+    i = int(at * SR)
+    m = len(mix) - i
+    if m <= 0 or gain <= 0.0:
+        return
+    tt = t_axis(m)
+    sig = sweep(tt, f0, f1, sweep_tau) * np.exp(-tt / tau)
+    sig *= np.clip(tt / attack, 0.0, 1.0)
+    mix[i:] += sig * gain
+
+
+# Real-gunfire layer model: supersonic crack (bright noise, a few ms), muzzle blast (broadband
+# noise, a few tens of ms), pressure boom (falling low sine), mechanical action (delayed clack),
+# and outdoor slap-back echoes (delayed low-passed copies of the blast that get duller over time).
+GUNSHOT_PROFILES = {
+    'Pistol': dict(
+        seed=101, dur=0.42, drive=1.8,
+        crack=(2400.0, 9000.0, 0.0035, 0.9),
+        blast=(180.0, 1900.0, 0.020, 0.75, 0.0008),
+        boom=(165.0, 72.0, 0.030, 0.045, 0.75),
+        extras=[('noise', 0.040, 900.0, 3600.0, 0.010, 0.40), ('tone', 0.040, 480.0, 260.0, 0.015, 0.015, 0.30)],
+        tail=[(0.060, 60.0, 1200.0, 0.080, 0.22), (0.130, 50.0, 800.0, 0.090, 0.12)]),
+    'Magnum': dict(
+        seed=103, dur=0.62, drive=2.4,
+        crack=(2000.0, 8500.0, 0.0045, 1.0),
+        blast=(130.0, 1700.0, 0.035, 1.0, 0.0008),
+        boom=(130.0, 48.0, 0.050, 0.085, 1.25),
+        extras=[('noise', 0.055, 800.0, 3200.0, 0.012, 0.45), ('tone', 0.055, 430.0, 210.0, 0.020, 0.020, 0.35)],
+        tail=[(0.075, 55.0, 1000.0, 0.120, 0.30), (0.170, 45.0, 700.0, 0.140, 0.18), (0.300, 40.0, 500.0, 0.150, 0.09)]),
+    'SMG': dict(
+        seed=107, dur=0.36, drive=1.7,
+        crack=(2600.0, 9500.0, 0.0030, 0.85),
+        blast=(190.0, 2000.0, 0.016, 0.65, 0.0008),
+        boom=(180.0, 82.0, 0.024, 0.035, 0.60),
+        extras=[('noise', 0.032, 1100.0, 4200.0, 0.008, 0.55), ('tone', 0.032, 520.0, 300.0, 0.012, 0.012, 0.35)],
+        tail=[(0.050, 70.0, 1300.0, 0.060, 0.18), (0.105, 60.0, 900.0, 0.070, 0.09)]),
+    'Shotgun': dict(
+        seed=109, dur=0.86, drive=2.6,
+        crack=(1600.0, 7000.0, 0.0060, 0.8),
+        blast=(110.0, 1600.0, 0.048, 1.25, 0.0008),
+        boom=(112.0, 38.0, 0.070, 0.105, 1.60),
+        # Pump action after the shot: two mechanical clacks (back, forward).
+        extras=[('noise', 0.300, 700.0, 2800.0, 0.010, 0.40), ('tone', 0.300, 380.0, 220.0, 0.015, 0.015, 0.30),
+                ('noise', 0.420, 800.0, 3200.0, 0.012, 0.50), ('tone', 0.420, 420.0, 240.0, 0.015, 0.018, 0.35)],
+        tail=[(0.080, 50.0, 950.0, 0.160, 0.35), (0.190, 42.0, 650.0, 0.180, 0.20), (0.330, 38.0, 450.0, 0.200, 0.10)]),
+    'Rifle': dict(
+        seed=113, dur=0.58, drive=2.2,
+        crack=(2200.0, 9000.0, 0.0050, 1.0),
+        blast=(140.0, 1800.0, 0.027, 0.95, 0.0008),
+        boom=(145.0, 52.0, 0.045, 0.060, 1.05),
+        extras=[('noise', 0.048, 950.0, 3600.0, 0.011, 0.42), ('tone', 0.048, 470.0, 250.0, 0.016, 0.016, 0.32)],
+        tail=[(0.070, 55.0, 1100.0, 0.120, 0.30), (0.160, 45.0, 750.0, 0.140, 0.17), (0.280, 40.0, 500.0, 0.150, 0.08)]),
+    'LMG': dict(
+        seed=127, dur=0.68, drive=2.3,
+        crack=(2000.0, 8500.0, 0.0055, 1.0),
+        blast=(125.0, 1700.0, 0.031, 1.05, 0.0008),
+        boom=(128.0, 45.0, 0.055, 0.075, 1.30),
+        extras=[('noise', 0.056, 900.0, 3400.0, 0.013, 0.48), ('tone', 0.056, 440.0, 230.0, 0.018, 0.018, 0.36)],
+        tail=[(0.080, 52.0, 1000.0, 0.150, 0.32), (0.180, 44.0, 700.0, 0.160, 0.19), (0.310, 38.0, 480.0, 0.180, 0.09)]),
+    'Sniper': dict(
+        seed=131, dur=1.10, drive=2.8,
+        crack=(1900.0, 9500.0, 0.0070, 1.2),
+        blast=(105.0, 1600.0, 0.040, 1.15, 0.0008),
+        boom=(108.0, 40.0, 0.085, 0.110, 1.70),
+        # Bolt action cycled after the shot: two clacks.
+        extras=[('noise', 0.400, 750.0, 2600.0, 0.012, 0.35), ('tone', 0.400, 390.0, 220.0, 0.018, 0.018, 0.28),
+                ('noise', 0.520, 850.0, 3000.0, 0.014, 0.42), ('tone', 0.520, 430.0, 250.0, 0.018, 0.020, 0.32)],
+        tail=[(0.085, 48.0, 950.0, 0.240, 0.42), (0.210, 40.0, 650.0, 0.280, 0.25), (0.380, 35.0, 420.0, 0.300, 0.13)]),
+    'Launcher': dict(
+        seed=137, dur=0.82, drive=1.6,
+        # No supersonic crack: exhaust whoosh with a slow attack, deep thoomp and a metal clank.
+        crack=(0.0, 0.0, 0.0, 0.0),
+        blast=(220.0, 2400.0, 0.110, 1.0, 0.025),
+        boom=(152.0, 46.0, 0.060, 0.095, 1.50),
+        extras=[('noise', 0.090, 500.0, 2200.0, 0.020, 0.35), ('tone', 0.090, 360.0, 200.0, 0.020, 0.030, 0.40)],
+        tail=[(0.140, 45.0, 700.0, 0.200, 0.22), (0.300, 38.0, 450.0, 0.220, 0.10)]),
+}
+
+
+def gunshot(profile):
+    """Layered gunshot for one weapon class, soft-clipped for punch."""
+    n = int(SR * profile['dur'])
+    rng = np.random.default_rng(profile['seed'])
+    mix = np.zeros(n)
+
+    c_lo, c_hi, c_tau, c_gain = profile['crack']
+    add_noise(mix, rng, 0.0, c_lo, c_hi, c_tau, c_gain)
+
+    b_lo, b_hi, b_tau, b_gain, b_attack = profile['blast']
+    add_noise(mix, rng, 0.0, b_lo, b_hi, b_tau, b_gain, attack=b_attack)
+
+    f0, f1, sw_tau, bm_tau, bm_gain = profile['boom']
+    add_tone(mix, 0.0, f0, f1, sw_tau, bm_tau, bm_gain)
+
+    for ev in profile.get('extras', []):
+        if ev[0] == 'noise':
+            _, at, lo, hi, tau, gain = ev
+            add_noise(mix, rng, at, lo, hi, tau, gain)
+        else:
+            _, at, ef0, ef1, esw, etau, gain = ev
+            add_tone(mix, at, ef0, ef1, esw, etau, gain)
+
+    for at, lo, hi, tau, gain in profile.get('tail', []):
+        add_noise(mix, rng, at, lo, hi, tau, gain)
+
+    # Soft saturation: adds harmonics and keeps the transient punchy after normalization.
+    top = float(np.max(np.abs(mix)))
+    if top > 0.0:
+        mix = np.tanh(mix * (profile['drive'] / top))
+    return mix
+
+
+def make_gunshot(name):
+    profile = GUNSHOT_PROFILES[name]
+    return lambda: gunshot(profile)
 
 
 def reload():
@@ -225,7 +357,14 @@ def plane_engine():
 
 
 SOUNDS = {
-    'Gunfire': gunfire,
+    'GunfirePistol': make_gunshot('Pistol'),
+    'GunfireMagnum': make_gunshot('Magnum'),
+    'GunfireSMG': make_gunshot('SMG'),
+    'GunfireShotgun': make_gunshot('Shotgun'),
+    'GunfireRifle': make_gunshot('Rifle'),
+    'GunfireLMG': make_gunshot('LMG'),
+    'GunfireSniper': make_gunshot('Sniper'),
+    'GunfireLauncher': make_gunshot('Launcher'),
     'Reload': reload,
     'Slide': slide,
     'Mantle': mantle,

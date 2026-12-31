@@ -16,7 +16,14 @@ enum class EPDAudioCue : uint8
 	Footstep,
 	Land,
 	ShellCasing,
-	Gunfire,
+	GunfirePistol,
+	GunfireMagnum,
+	GunfireSMG,
+	GunfireShotgun,
+	GunfireRifle,
+	GunfireLMG,
+	GunfireSniper,
+	GunfireLauncher,
 	HeadshotChime,
 	Reload,
 	Slide,
@@ -83,9 +90,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PD|Audio")
 	void PlayShellCasing(FVector Location);
 
-	/** Gunfire cue. Slightly louder and fuller when fired by the local player. */
+	/** Gunfire cue for the weapon's sound class. Slightly louder and fuller when fired by the local player. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Audio")
-	void PlayGunfire(FVector Location, bool bFirstPerson);
+	void PlayGunfire(FVector Location, bool bFirstPerson, EPDWeaponSoundClass SoundClass = EPDWeaponSoundClass::Rifle);
 
 	/** Headshot confirm chime. Played in 2D so the shooter hears it clearly. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Audio")

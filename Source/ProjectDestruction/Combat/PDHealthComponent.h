@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "PDCoreTypes.h"
 #include "PDHealthComponent.generated.h"
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FPDOnHealthChanged, float, NewHealth, float, MaxHealth);
@@ -70,12 +71,20 @@ public:
 	void ApplyDirectDamage(float Amount, FVector HitLocation, AActor* Causer, FName BoneName = NAME_None);
 
 	/**
-	 * Handles a point-damage event with its hit bone and applies the zone multiplier.
+	 * Handles a point-damage event with its hit bone / impact location and applies the zone multiplier.
 	 * Call from an owner actor's TakeDamage override and return early when this returns true,
 	 * so the OnTakeAnyDamage broadcast is not applied a second time.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "PD|Combat")
 	bool HandlePointDamage(float Damage, FVector HitLocation, AActor* DamageCauser, FName BoneName);
+
+	/**
+	 * Classifies a hit into a body zone. A named skeleton bone wins (head / spine / limb bones).
+	 * Without a bone (procedural shape characters) the impact height on the character capsule decides:
+	 * top 24 % of the capsule is Head, bottom 38 % is Limb, the rest is Torso.
+	 */
+	UFUNCTION(BlueprintPure, Category = "PD|Combat")
+	static EPDHitZone ClassifyHitZone(FName BoneName, FVector HitLocation, const AActor* HitActor);
 
 	/**
 	 * Maps a skeleton bone name to a zone multiplier.
@@ -101,13 +110,13 @@ public:
 	float MaxHealth = 100.f;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Health", meta = (ClampMin = "0.0"))
-	float HeadMultiplier = 1.5f;
+	float HeadMultiplier = 2.0f;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Health", meta = (ClampMin = "0.0"))
 	float TorsoMultiplier = 1.0f;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Health", meta = (ClampMin = "0.0"))
-	float LimbMultiplier = 0.75f;
+	float LimbMultiplier = 0.65f;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "PD|Health")
 	bool bEnableRegen = true;

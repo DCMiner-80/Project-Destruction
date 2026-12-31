@@ -4,7 +4,7 @@
 # mode self-test session, a showcase bot session, a survival mode session, a RestartTest session, a
 # melee Rusher session, a UI test session (HUD, pause menu, stats page and end screen screenshots) and a
 # map switch session (the Map row loads PD_ManhattanNight).
-# 72 checks in total (23 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 5 map).
+# 75 checks in total (26 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 5 map).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
@@ -56,6 +56,9 @@ check     "HUD painting"            "PDHUDWidget native paint active"
 check     "weapons test all 17"     "PDGameMode: WeaponsTest done, fired all 17 slots"
 check     "weapon 17/17 equipped"   "PDWeapon equipped .* \[17/17\]"
 check     "bullets hit"             "PDBullet: hit "
+check     "hit zones and falloff"   "PDBullet: hit .* zone=(head|torso|limb|none) falloff=[0-9.]+ dmg="
+check     "gunshots per sound class" "PDAudio: gunfire class=[0-7] firstPerson=[01]"
+check     "sound cue table loaded"  "PDAudio: default cue table entries=19"
 check     "explosive bullet"        "PDBullet: explosive hit"
 check     "bots seek player"        "PDBotAIController: .* seeking player"
 check     "bots fire"               "BTTask_PDFireAtTarget: .* fired a bullet"

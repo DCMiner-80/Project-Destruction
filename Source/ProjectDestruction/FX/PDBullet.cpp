@@ -23,6 +23,18 @@ namespace
 
 	/** Number of bullet hits that break one small destructible prop. */
 	constexpr int32 PropGunfireHitsToBreak = 8;
+
+	/** Short zone name for hit logs. */
+	const TCHAR* ZoneName(EPDHitZone Zone)
+	{
+		switch (Zone)
+		{
+		case EPDHitZone::Head: return TEXT("head");
+		case EPDHitZone::Torso: return TEXT("torso");
+		case EPDHitZone::Limb: return TEXT("limb");
+		default: return TEXT("none");
+		}
+	}
 }
 
 APDBullet::APDBullet()
@@ -156,11 +168,24 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 	const FVector TravelDirection = Velocity.GetSafeNormal();
 	const float FlightTime = World->GetTimeSeconds() - StartTime;
 	const float Distance = FVector::Dist(StartLocation, Hit.ImpactPoint);
-	const bool bHeadshot = UPDWeaponComponent::IsHeadshotBoneName(Hit.BoneName);
 
 	const UPDHealthComponent* Health = HitActor->FindComponentByClass<UPDHealthComponent>();
 	const bool bPawnTarget = Health != nullptr;
 	const bool bWasAlive = Health != nullptr && !Health->IsDead();
+
+	// Hit zone: named skeleton bone first, then the impact height on the target (procedural bots
+	// have no skeleton, so a shot above the shoulders is a head hit and a low shot is a limb hit).
+	const EPDHitZone HitZone = bPawnTarget ? UPDHealthComponent::ClassifyHitZone(Hit.BoneName, Hit.ImpactPoint, HitActor) : EPDHitZone::None;
+	const bool bHeadshot = HitZone == EPDHitZone::Head;
+
+	// Bullet energy loss: full damage up to FalloffStart, then a linear drop to MinDamageFraction at FalloffEnd.
+	float Falloff = 1.f;
+	if (Params.FalloffEnd > Params.FalloffStart)
+	{
+		const float FalloffAlpha = FMath::Clamp((Distance - Params.FalloffStart) / (Params.FalloffEnd - Params.FalloffStart), 0.f, 1.f);
+		Falloff = FMath::Lerp(1.f, FMath::Clamp(Params.MinDamageFraction, 0.f, 1.f), FalloffAlpha);
+	}
+	const float FinalDamage = Params.Damage * Falloff;
 
 	// Bots never hurt each other: a bullet fired by a bot ignores hits on other non-player pawns.
 	const APawn* ShooterPawn = Cast<APawn>(Shooter.Get());
@@ -169,7 +194,7 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 		&& HitPawn != nullptr && !HitPawn->IsPlayerControlled();
 	if (!bFriendlyPawn)
 	{
-		UGameplayStatics::ApplyPointDamage(HitActor, Params.Damage, TravelDirection, Hit, InstigatorController.Get(), Shooter.Get(), UDamageType::StaticClass());
+		UGameplayStatics::ApplyPointDamage(HitActor, FinalDamage, TravelDirection, Hit, InstigatorController.Get(), Shooter.Get(), UDamageType::StaticClass());
 	}
 	else
 	{
@@ -237,8 +262,8 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 		}
 	}
 
-	UE_LOG(LogPD, Verbose, TEXT("PDBullet: hit %s at (%.0f,%.0f,%.0f) dist=%.0fcm flight=%.3fs headshot=%d pawn=%d"),
-		*HitName, Hit.ImpactPoint.X, Hit.ImpactPoint.Y, Hit.ImpactPoint.Z, Distance, FlightTime, bHeadshot ? 1 : 0, bPawnTarget ? 1 : 0);
+	UE_LOG(LogPD, Verbose, TEXT("PDBullet: hit %s at (%.0f,%.0f,%.0f) dist=%.0fcm flight=%.3fs headshot=%d pawn=%d zone=%s falloff=%.2f dmg=%.1f"),
+		*HitName, Hit.ImpactPoint.X, Hit.ImpactPoint.Y, Hit.ImpactPoint.Z, Distance, FlightTime, bHeadshot ? 1 : 0, bPawnTarget ? 1 : 0, ZoneName(HitZone), Falloff, FinalDamage);
 
 	Destroy();
 }

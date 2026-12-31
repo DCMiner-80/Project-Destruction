@@ -45,6 +45,20 @@ enum class EPDBallisticMode : uint8
 	Projectile
 };
 
+/** Gunshot sound family. Selects the gunshot wave (sound layers, length and weight). */
+UENUM(BlueprintType)
+enum class EPDWeaponSoundClass : uint8
+{
+	Pistol,
+	Magnum,
+	SMG,
+	Shotgun,
+	Rifle,
+	LMG,
+	Sniper,
+	Launcher
+};
+
 /** Tactical or lethal equipment slot. */
 UENUM(BlueprintType)
 enum class EPDEquipmentType : uint8

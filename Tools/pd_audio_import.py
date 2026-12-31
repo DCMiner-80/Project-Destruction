@@ -18,7 +18,11 @@ PROJ = r'C:\Users\Dcimi\Project Destruction'
 SRC_DIR = os.path.join(PROJ, 'Tools', 'audio_src')
 OUT = r'C:\Users\Dcimi\AppData\Local\Temp\pd_audio_out.txt'
 AUDIO_PATH = '/Game/PD/Audio'
-NAMES = ['Footstep', 'Land', 'ShellCasing', 'Gunfire', 'HeadshotChime', 'Reload', 'Slide', 'Mantle']
+NAMES = ['Footstep', 'Land', 'ShellCasing', 'HeadshotChime', 'Reload', 'Slide', 'Mantle']
+# Per-weapon-class gunshot waves: imported as SoundWaves only (no SoundCue); the C++ audio
+# manager loads them directly (SW_GunfirePistol, SW_GunfireMagnum, ...).
+GUNFIRE_NAMES = ['GunfirePistol', 'GunfireMagnum', 'GunfireSMG', 'GunfireShotgun',
+                 'GunfireRifle', 'GunfireLMG', 'GunfireSniper', 'GunfireLauncher']
 # Looping vehicle engine waves: imported as SoundWaves only (no SoundCue), looping flag set.
 LOOP_NAMES = ['CarEngine', 'PlaneEngine']
 
@@ -43,7 +47,7 @@ EAL = unreal.EditorAssetLibrary
 
 def import_wavs():
     tasks = []
-    for name in NAMES + LOOP_NAMES:
+    for name in NAMES + GUNFIRE_NAMES + LOOP_NAMES:
         fn = os.path.join(SRC_DIR, 'SW_%s.wav' % name)
         if not os.path.isfile(fn):
             log('WAV MISSING', fn)
@@ -85,6 +89,7 @@ def verify():
         cue = unreal.load_asset(AUDIO_PATH + '/SC_' + name)
         cue_ok = False
         cue_wave = None
+        cue_path = None
         if cue is not None:
             try:
                 fn = cue.get_editor_property('first_node')
@@ -116,8 +121,24 @@ def verify():
         log('%-14s exists=1 looping=%s' % ('SW_' + name, looping))
         if looping:
             loop_ok += 1
-    log('waves+cues ok: %d / %d, loops ok: %d / %d, missing: %s' % (ok, len(NAMES), loop_ok, len(LOOP_NAMES), missing if missing else 'none'))
-    log('STATUS', 'OK' if (ok == len(NAMES) and loop_ok == len(LOOP_NAMES) and not missing) else 'PARTIAL')
+    gun_ok = 0
+    for name in GUNFIRE_NAMES:
+        wpath = AUDIO_PATH + '/SW_' + name
+        wave = unreal.load_asset(wpath)
+        if wave is None:
+            missing.append(name)
+            log('GUN WAVE MISSING', wpath)
+            continue
+        dur = None
+        try:
+            dur = wave.get_editor_property('duration')
+        except Exception as e:
+            log('  gun prop ERR', name, e)
+        log('%-22s exists=1 dur=%.3f' % ('SW_' + name, float(dur) if dur is not None else -1.0))
+        gun_ok += 1
+    log('waves+cues ok: %d / %d, gun waves ok: %d / %d, loops ok: %d / %d, missing: %s' % (
+        ok, len(NAMES), gun_ok, len(GUNFIRE_NAMES), loop_ok, len(LOOP_NAMES), missing if missing else 'none'))
+    log('STATUS', 'OK' if (ok == len(NAMES) and gun_ok == len(GUNFIRE_NAMES) and loop_ok == len(LOOP_NAMES) and not missing) else 'PARTIAL')
 
 
 def main():

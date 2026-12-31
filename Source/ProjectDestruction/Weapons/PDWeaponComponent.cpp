@@ -482,7 +482,7 @@ void UPDWeaponComponent::FireShot()
 	{
 		const APawn* Pawn = GetOwnerPawn();
 		const bool bFirstPerson = Pawn != nullptr && Pawn->IsPlayerControlled();
-		Audio->PlayGunfire(MuzzleLocation, bFirstPerson);
+		Audio->PlayGunfire(MuzzleLocation, bFirstPerson, Cfg.SoundClass);
 		Audio->PlayShellCasing(MuzzleLocation);
 	}
 	// Accuracy stat: one shot per trigger pull for the player weapon.
@@ -559,6 +559,9 @@ void UPDWeaponComponent::SpawnBulletShot(const FPDWeaponConfig& Cfg, const FVect
 
 	FPDBulletParams Params;
 	Params.Damage = Cfg.Damage;
+	Params.FalloffStart = Cfg.DamageFalloffStart;
+	Params.FalloffEnd = Cfg.DamageFalloffEnd;
+	Params.MinDamageFraction = Cfg.MinDamageFraction;
 	Params.ExplosionRadius = Cfg.ExplosionRadius;
 	Params.ExplosionDamage = Cfg.ExplosionDamage;
 	Params.Speed = FMath::Max(Cfg.BulletSpeed, 500.f);

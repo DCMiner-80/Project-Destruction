@@ -1,5 +1,6 @@
 #include "PDHealthComponent.h"
 #include "ProjectDestruction.h"
+#include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/PlayerController.h"
@@ -25,6 +26,22 @@ namespace
 		const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
 		const APDVehicle* Vehicle = PC ? Cast<APDVehicle>(PC->GetPawn()) : nullptr;
 		return Vehicle != nullptr && Vehicle->GetDriverCharacter() == Character;
+	}
+
+	/** Height fractions of the body (capsule) used when a hit has no skeleton bone. */
+	constexpr float PDHeadZoneFraction = 0.76f;
+	constexpr float PDLimbZoneFraction = 0.38f;
+
+	/** Zone name for damage logs. */
+	const TCHAR* ZoneLogName(EPDHitZone Zone)
+	{
+		switch (Zone)
+		{
+		case EPDHitZone::Head: return TEXT("head");
+		case EPDHitZone::Torso: return TEXT("torso");
+		case EPDHitZone::Limb: return TEXT("limb");
+		default: return TEXT("none");
+		}
 	}
 
 	/** True when the damage causer is the player pawn or a vehicle the player drives. */
@@ -155,13 +172,73 @@ bool UPDHealthComponent::HandlePointDamage(float Damage, FVector HitLocation, AA
 {
 	if (!bDead && !bInvulnerable && Damage > 0.f)
 	{
-		const float Multiplier = GetZoneMultiplierForBone(BoneName, HeadMultiplier, TorsoMultiplier, LimbMultiplier);
+		const EPDHitZone Zone = ClassifyHitZone(BoneName, HitLocation, GetOwner());
+		const float Multiplier = Zone == EPDHitZone::Head ? HeadMultiplier
+			: (Zone == EPDHitZone::Limb ? LimbMultiplier : TorsoMultiplier);
+		UE_LOG(LogPD, Verbose, TEXT("PDHealth: %s point hit zone=%s multiplier=%.2f damage=%.1f health_before=%.0f"),
+			*GetNameSafe(GetOwner()), ZoneLogName(Zone), Multiplier, Damage * Multiplier, Health);
 		const FVector SourceLocation = IsValid(DamageCauser) ? DamageCauser->GetActorLocation() : HitLocation;
 		ApplyDamageInternal(Damage * Multiplier, SourceLocation, DamageCauser);
 	}
 
 	// The health component owns damage handling for this actor: always consume the event.
 	return true;
+}
+
+EPDHitZone UPDHealthComponent::ClassifyHitZone(FName BoneName, FVector HitLocation, const AActor* HitActor)
+{
+	// 1) Named skeleton bone: skeletal meshes carry the exact body part.
+	if (!BoneName.IsNone())
+	{
+		const FString Bone = BoneName.ToString().ToLower();
+		if (Bone.Contains(TEXT("head")))
+		{
+			return EPDHitZone::Head;
+		}
+		if (Bone.Contains(TEXT("upperarm")) || Bone.Contains(TEXT("lowerarm")) || Bone.Contains(TEXT("hand"))
+			|| Bone.Contains(TEXT("thigh")) || Bone.Contains(TEXT("calf")) || Bone.Contains(TEXT("foot")))
+		{
+			return EPDHitZone::Limb;
+		}
+		return EPDHitZone::Torso;
+	}
+
+	// 2) No bone (procedural shape bodies): use the impact height on the character capsule.
+	//    The capsule is the real body volume; actor bounds also include view models and FX parts.
+	if (HitActor != nullptr)
+	{
+		float BodyBottom = 0.f;
+		float BodyHeight = 0.f;
+		if (const UCapsuleComponent* Capsule = HitActor->FindComponentByClass<UCapsuleComponent>())
+		{
+			const FVector CapsuleCenter = Capsule->GetComponentLocation();
+			BodyHeight = Capsule->GetScaledCapsuleHalfHeight() * 2.f;
+			BodyBottom = CapsuleCenter.Z - Capsule->GetScaledCapsuleHalfHeight();
+		}
+		else
+		{
+			FVector BoundsOrigin = FVector::ZeroVector;
+			FVector BoundsExtent = FVector::ZeroVector;
+			HitActor->GetActorBounds(false, BoundsOrigin, BoundsExtent);
+			BodyHeight = BoundsExtent.Z * 2.f;
+			BodyBottom = BoundsOrigin.Z - BoundsExtent.Z;
+		}
+		if (BodyHeight > 1.f)
+		{
+			const float Fraction = (HitLocation.Z - BodyBottom) / BodyHeight;
+			if (Fraction >= PDHeadZoneFraction)
+			{
+				return EPDHitZone::Head;
+			}
+			if (Fraction <= PDLimbZoneFraction)
+			{
+				return EPDHitZone::Limb;
+			}
+			return EPDHitZone::Torso;
+		}
+	}
+
+	return EPDHitZone::Torso;
 }
 
 void UPDHealthComponent::HandleTakeAnyDamage(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser)
@@ -272,28 +349,10 @@ void UPDHealthComponent::StopRegen()
 
 float UPDHealthComponent::GetZoneMultiplierForBone(FName BoneName, float HeadMultiplier, float TorsoMultiplier, float LimbMultiplier)
 {
-	if (BoneName.IsNone())
+	switch (ClassifyHitZone(BoneName, FVector::ZeroVector, nullptr))
 	{
-		return TorsoMultiplier;
+	case EPDHitZone::Head: return HeadMultiplier;
+	case EPDHitZone::Limb: return LimbMultiplier;
+	default: return TorsoMultiplier;
 	}
-
-	const FString Bone = BoneName.ToString().ToLower();
-
-	if (Bone.Contains(TEXT("head")))
-	{
-		return HeadMultiplier;
-	}
-
-	if (Bone.Contains(TEXT("spine")) || Bone.Contains(TEXT("pelvis")) || Bone.Contains(TEXT("clavicle")) || Bone.Contains(TEXT("neck")))
-	{
-		return TorsoMultiplier;
-	}
-
-	if (Bone.Contains(TEXT("upperarm")) || Bone.Contains(TEXT("lowerarm")) || Bone.Contains(TEXT("hand"))
-		|| Bone.Contains(TEXT("thigh")) || Bone.Contains(TEXT("calf")) || Bone.Contains(TEXT("foot")))
-	{
-		return LimbMultiplier;
-	}
-
-	return TorsoMultiplier;
 }
