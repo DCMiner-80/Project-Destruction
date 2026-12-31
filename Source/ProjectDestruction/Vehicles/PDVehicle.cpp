@@ -825,7 +825,7 @@ void APDVehicle::Tick(float DeltaSeconds)
 	// Ignore the F press that entered the vehicle in this same frame.
 	const APDPlayerController* PDController = Cast<APDPlayerController>(PC);
 	const FKey ExitKey = PDController ? PDController->GetVehicleKey() : EKeys::F;
-	if (!bTestInput && PC->WasInputKeyJustPressed(ExitKey) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
+	if (!bTestInput && (PC->WasInputKeyJustPressed(ExitKey) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left)) && World->GetTimeSeconds() - EnterWorldTime > 0.2)
 	{
 		ExitVehicle(PC);
 		return;

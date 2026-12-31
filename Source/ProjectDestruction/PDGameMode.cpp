@@ -8,6 +8,7 @@
 #include "Combat/PDHealthComponent.h"
 #include "Combat/PDHealthPickup.h"
 #include "Combat/PDThrowable.h"
+#include "Components/AudioComponent.h"
 #include "PDCoreTypes.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -24,12 +25,24 @@
 #include "PDGameSave.h"
 #include "PDPlayerController.h"
 #include "ProjectDestruction.h"
+#include "Sound/SoundBase.h"
 #include "TimerManager.h"
 #include "UObject/ConstructorHelpers.h"
 #include "UObject/Package.h"
 #include "UnrealClient.h"
 #include "Vehicles/PDVehicle.h"
+#include "Weapons/PDWeaponCatalog.h"
 #include "Weapons/PDWeaponComponent.h"
+
+const TCHAR* PDGetGameModeLabel(EPDGameModeType Type)
+{
+	switch (Type)
+	{
+	case EPDGameModeType::Survival: return TEXT("Survival");
+	case EPDGameModeType::HoldZone: return TEXT("Hold Zone");
+	default: return TEXT("Kill Target");
+	}
+}
 
 namespace
 {
@@ -49,6 +62,25 @@ namespace
 	const TCHAR* const PDDifficultyKey = TEXT("Difficulty");
 	const TCHAR* const PDDeveloperModeKey = TEXT("DeveloperMode");
 	const TCHAR* const PDGameModeKey = TEXT("GameMode");
+	const TCHAR* const PDStartWeaponKey = TEXT("StartWeapon");
+
+	// Hold-the-zone objective: score target and points per second inside the zone.
+	constexpr int32 PDZoneTargetScore = 150;
+	constexpr float PDZoneScorePerSecond = 5.f;
+
+	// Night background loop asset (Tools/pd_audio.py -> SW_AmbientNight, looping SoundWave).
+	const TCHAR* const PDAmbientNightAsset = TEXT("/Game/PD/Audio/SW_AmbientNight.SW_AmbientNight");
+
+	/** Mode name for logs. */
+	const TCHAR* PDGameModeLogName(EPDGameModeType Type)
+	{
+		switch (Type)
+		{
+		case EPDGameModeType::Survival: return TEXT("survival");
+		case EPDGameModeType::HoldZone: return TEXT("holdzone");
+		default: return TEXT("killtarget");
+		}
+	}
 
 	// Spawn safety, pickups, score popups and survival scaling.
 	constexpr float PDSpawnProtectionSeconds = 0.5f;
@@ -102,6 +134,8 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	ComboLastTime = -1000.0;
 	SurvivalWave = 1;
 	bSurvivalWavePending = false;
+	ZoneScore = 0.f;
+	bWasInZone = false;
 	ScorePopups.Reset();
 	ActivePickups.Reset();
 	BotSpawnPool.Reset();
@@ -132,16 +166,27 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	int32 LoadedGameMode = static_cast<int32>(GameModeType);
 	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDGameModeKey, LoadedGameMode, GGameUserSettingsIni))
 	{
-		GameModeType = LoadedGameMode == 1 ? EPDGameModeType::Survival : EPDGameModeType::KillTarget;
+		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(LoadedGameMode, 0, 2));
 	}
 
-	// Optional map URL option: ?Mode=1 selects Survival for this run only (0 = KillTarget).
+	// Optional map URL option: ?Mode=0|1|2 selects the match type for this run only.
 	const FString ModeOption = UGameplayStatics::ParseOption(Options, TEXT("Mode"));
 	if (!ModeOption.IsEmpty())
 	{
-		GameModeType = FCString::Atoi(*ModeOption) == 1 ? EPDGameModeType::Survival : EPDGameModeType::KillTarget;
-		UE_LOG(LogPD, Log, TEXT("APDGameMode: Mode option '%s' -> %s."), *ModeOption, IsSurvival() ? TEXT("Survival") : TEXT("KillTarget"));
+		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(FCString::Atoi(*ModeOption), 0, 2));
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: Mode option '%s' -> %s."), *ModeOption, PDGetGameModeLabel(GameModeType));
 	}
+
+	// Saved start weapon (catalog slot; clamped to the unlocked weapons in StartPlay after the stats load).
+	SelectedStartWeapon = 0;
+	int32 LoadedStartWeapon = 0;
+	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDStartWeaponKey, LoadedStartWeapon, GGameUserSettingsIni))
+	{
+		SelectedStartWeapon = FMath::Max(0, LoadedStartWeapon);
+	}
+
+	// Start screen: a map load with no URL options (or ?Start=1) opens the start menu (Play / Map / Game Mode / Settings / Quit).
+	bStartMenuWanted = Options.IsEmpty() || UGameplayStatics::ParseOption(Options, TEXT("Start")) == TEXT("1");
 
 	// Optional map URL option: ?RestartTest=1 calls RestartMatch after 2 s and checks the saved bot count (test hook).
 	bRestartTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("RestartTest")) == TEXT("1");
@@ -274,8 +319,15 @@ void APDGameMode::StartPlay()
 		SetTickableWhenPaused(true);
 	}
 	LoadStats();
+	SelectedStartWeapon = FMath::Clamp(SelectedStartWeapon, 0, FMath::Max(0, GetUnlockedWeaponCount() - 1));
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: start weapon slot=%d (%d/%d unlocked), total kills=%d."), SelectedStartWeapon, GetUnlockedWeaponCount(), PDWeaponCatalog::GetWeaponCount(), TotalKills);
 	SpawnTestBots();
 	SpawnVehicles();
+	if (IsHoldZone())
+	{
+		PickZoneCenter();
+	}
+	StartNightAmbient();
 	if (bDeveloperMode)
 	{
 		ApplyDeveloperModeToPlayer();
@@ -418,6 +470,12 @@ void APDGameMode::Tick(float DeltaSeconds)
 				EndMatch();
 			}
 		}
+	}
+
+	// Hold the zone: score while the player stands in the zone; the match ends at the target score.
+	if (IsHoldZone() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.25f)
+	{
+		UpdateHoldZone(DeltaSeconds);
 	}
 }
 
@@ -956,7 +1014,7 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			}
 
 			// Match loop: the killing blow that reaches the target ends the match (no more respawns).
-			if (!IsSurvival() && PlayerKills >= MatchKillTarget)
+			if (GameModeType == EPDGameModeType::KillTarget && PlayerKills >= MatchKillTarget)
 			{
 				EndMatch();
 			}
@@ -1314,6 +1372,17 @@ void APDGameMode::GetStatsLines(TArray<FString>& OutLines) const
 	OutLines.Add(FString::Printf(TEXT("Matches  %d      Total kills  %d"), MatchesPlayed, TotalKills));
 	OutLines.Add(FString::Printf(TEXT("Props destroyed  %d      Vehicles destroyed  %d"), PropsDestroyedTotal, VehiclesDestroyedTotal));
 	OutLines.Add(FString::Printf(TEXT("Total score  %d      Damage taken  %d"), TotalScore, TotalDamageTaken));
+	{
+		TArray<FPDWeaponConfig> Catalog;
+		PDWeaponCatalog::BuildDefaultLoadout(Catalog);
+		const FString StartName = Catalog.IsValidIndex(SelectedStartWeapon) ? Catalog[SelectedStartWeapon].DisplayName : FString(TEXT("?"));
+		const int32 Unlocked = GetUnlockedWeaponCount();
+		OutLines.Add(FString::Printf(TEXT("Weapons unlocked  %d / %d      Start weapon  %s"), Unlocked, Catalog.Num(), *StartName));
+		if (Unlocked < Catalog.Num())
+		{
+			OutLines.Add(FString::Printf(TEXT("Next unlock (%s): total kills %d / %d"), *Catalog[Unlocked].DisplayName, TotalKills, GetWeaponUnlockKills(Unlocked)));
+		}
+	}
 	OutLines.Add(TEXT(""));
 	static const TCHAR* const DifficultyNames[3] = { TEXT("Easy"), TEXT("Normal"), TEXT("Hard") };
 	for (int32 Index = 0; Index < 3; ++Index)
@@ -1326,13 +1395,13 @@ void APDGameMode::GetStatsLines(TArray<FString>& OutLines) const
 
 void APDGameMode::SetGameModeType(EPDGameModeType NewType)
 {
-	GameModeType = NewType;
+	GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(static_cast<int32>(NewType), 0, 2));
 	if (GConfig)
 	{
 		GConfig->SetInt(PDGameSettingsSection, PDGameModeKey, static_cast<int32>(GameModeType), GGameUserSettingsIni);
 		GConfig->Flush(false, *GGameUserSettingsIni);
 	}
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: game mode=%s (next match)"), IsSurvival() ? TEXT("Survival") : TEXT("KillTarget"));
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: game mode=%s (next match)"), PDGetGameModeLabel(GameModeType));
 }
 
 void APDGameMode::RespawnBotSlot(int32 SlotIndex)
@@ -2074,6 +2143,184 @@ void APDGameMode::UpdateMapTest(float DeltaSeconds)
 	PC->RestartWithMapForTest(1, TEXT("AutoQuit=6"));
 }
 
+int32 APDGameMode::GetZoneTargetScore() const
+{
+	return PDZoneTargetScore;
+}
+
+// Hold the zone: +5 points per second while the player stands inside the zone; the match ends at 150.
+void APDGameMode::UpdateHoldZone(float DeltaSeconds)
+{
+	if (DeltaSeconds <= 0.f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+	const APDCharacter* PlayerChar = GetPlayerCharacter();
+	if (Pawn == nullptr || PlayerChar == nullptr || PlayerChar->IsDead())
+	{
+		bWasInZone = false;
+		return;
+	}
+	const bool bInZone = FVector::Dist2D(Pawn->GetActorLocation(), ZoneCenter) <= HoldZoneRadius;
+	if (bInZone != bWasInZone)
+	{
+		bWasInZone = bInZone;
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: player %s the zone (score %d / %d)."), bInZone ? TEXT("entered") : TEXT("left"), GetZoneScore(), PDZoneTargetScore);
+		if (bInZone)
+		{
+			PlayPlayerCue2D(EPDAudioCue::WaveStart);
+		}
+	}
+	if (!bInZone)
+	{
+		return;
+	}
+	ZoneScore += PDZoneScorePerSecond * DeltaSeconds;
+	if (ZoneScore >= static_cast<float>(PDZoneTargetScore))
+	{
+		ZoneScore = static_cast<float>(PDZoneTargetScore);
+		UE_LOG(LogPD, Log, TEXT("PDGameMode: zone held, score %d / %d."), GetZoneScore(), PDZoneTargetScore);
+		EndMatch();
+	}
+}
+
+void APDGameMode::PickZoneCenter()
+{
+	UWorld* World = GetWorld();
+	ZoneCenter = FVector::ZeroVector;
+	if (World == nullptr)
+	{
+		return;
+	}
+	FVector Candidate = FVector::ZeroVector;
+	if (BotSpawnPool.Num() > 0)
+	{
+		Candidate = BotSpawnPool[0].GetLocation();
+	}
+	else
+	{
+		for (TActorIterator<APlayerStart> It(World); It; ++It)
+		{
+			if (IsValid(*It))
+			{
+				Candidate = It->GetActorLocation();
+				break;
+			}
+		}
+	}
+	FHitResult FloorHit;
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(PDZoneFloor), false);
+	if (World->LineTraceSingleByChannel(FloorHit, Candidate + FVector(0.f, 0.f, 100.f), Candidate - FVector(0.f, 0.f, 2000.f), ECC_WorldStatic, QueryParams))
+	{
+		ZoneCenter = FloorHit.ImpactPoint;
+	}
+	else
+	{
+		ZoneCenter = Candidate;
+	}
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: hold zone at (%.0f,%.0f,%.0f) radius %.0f."), ZoneCenter.X, ZoneCenter.Y, ZoneCenter.Z, HoldZoneRadius);
+}
+
+void APDGameMode::StartNightAmbient()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || AmbientAudio != nullptr)
+	{
+		return;
+	}
+	const FString MapName = World->GetMapName();
+	if (!MapName.Contains(TEXT("Night")))
+	{
+		return;
+	}
+	USoundBase* Wave = LoadObject<USoundBase>(nullptr, PDAmbientNightAsset);
+	if (Wave == nullptr)
+	{
+		UE_LOG(LogPD, Warning, TEXT("PDGameMode: ambient night wave missing: %s"), PDAmbientNightAsset);
+		return;
+	}
+	AmbientAudio = UGameplayStatics::SpawnSound2D(World, Wave, 0.35f, 1.f, 0.f, nullptr, false, false);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: night ambient started on %s."), *MapName);
+}
+
+// ------------------------------------------------------------------ Start weapon and unlocks
+
+int32 APDGameMode::GetWeaponUnlockKills(int32 WeaponIndex) const
+{
+	return WeaponIndex <= 2 ? 0 : (WeaponIndex - 2) * 20;
+}
+
+int32 APDGameMode::GetUnlockedWeaponCount() const
+{
+	const int32 Count = PDWeaponCatalog::GetWeaponCount();
+	int32 Unlocked = 0;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		if (TotalKills >= GetWeaponUnlockKills(Index))
+		{
+			++Unlocked;
+		}
+		else
+		{
+			break;
+		}
+	}
+	return FMath::Max(Unlocked, 1);
+}
+
+void APDGameMode::SetStartWeaponIndex(int32 NewIndex)
+{
+	const int32 Unlocked = GetUnlockedWeaponCount();
+	SelectedStartWeapon = ((NewIndex % Unlocked) + Unlocked) % Unlocked;
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSettingsSection, PDStartWeaponKey, SelectedStartWeapon, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	ApplyStartWeaponToPlayer();
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: start weapon slot=%d (%d unlocked)."), SelectedStartWeapon, Unlocked);
+}
+
+void APDGameMode::ApplyStartWeaponToPlayer()
+{
+	if (bDeveloperMode)
+	{
+		return;
+	}
+	APDCharacter* PlayerChar = GetPlayerCharacter();
+	UPDWeaponComponent* Weapon = PlayerChar ? PlayerChar->GetWeaponComponent() : nullptr;
+	if (Weapon == nullptr)
+	{
+		return;
+	}
+	const int32 Index = FMath::Clamp(SelectedStartWeapon, 0, FMath::Max(0, GetUnlockedWeaponCount() - 1));
+	if (Index < Weapon->GetWeaponCount() && Weapon->GetWeaponSlotIndex() != Index)
+	{
+		Weapon->SelectWeaponSlot(Index);
+	}
+}
+
+void APDGameMode::ResetGameSettings()
+{
+	GameModeType = EPDGameModeType::KillTarget;
+	Difficulty = EPDDifficulty::Normal;
+	RequestedBotCount = 4;
+	SelectedStartWeapon = 0;
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSettingsSection, PDGameModeKey, static_cast<int32>(GameModeType), GGameUserSettingsIni);
+		GConfig->SetInt(PDGameSettingsSection, PDDifficultyKey, static_cast<int32>(Difficulty), GGameUserSettingsIni);
+		GConfig->SetInt(PDGameSettingsSection, PDBotCountKey, RequestedBotCount, GGameUserSettingsIni);
+		GConfig->SetInt(PDGameSettingsSection, PDStartWeaponKey, SelectedStartWeapon, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	ApplyDeveloperModeSetting(false, true);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: game settings reset to defaults."));
+}
+
 void APDGameMode::LoadStats()
 {
 	for (int32 Index = 0; Index < 3; ++Index)
@@ -2176,6 +2423,11 @@ void APDGameMode::EndMatch()
 			bNewBest = true;
 		}
 	}
+	else if (IsHoldZone())
+	{
+		// Hold Zone: the score best below is the only best for this mode.
+		bNewBest = PlayerScore > BestScoreByDifficulty[DifficultySlot];
+	}
 	else
 	{
 		// Best run = most kills, then fastest time to that kill count (per difficulty).
@@ -2205,7 +2457,7 @@ void APDGameMode::EndMatch()
 	++MatchesPlayed;
 	SaveStats();
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: match ended mode=%s kills=%d wave=%d score=%d time=%.1f newbest=%d accuracy=%d dealt=%.0f taken=%.0f props=%d vehicles=%d"),
-		IsSurvival() ? TEXT("survival") : TEXT("killtarget"), PlayerKills, SurvivalWave, PlayerScore, LastMatchTimeSeconds, bNewBest ? 1 : 0,
+		PDGameModeLogName(GameModeType), PlayerKills, SurvivalWave, PlayerScore, LastMatchTimeSeconds, bNewBest ? 1 : 0,
 		GetAccuracyPercent(), MatchDamageDealt, MatchDamageTaken, MatchPropsDestroyed, MatchVehiclesDestroyed);
 }
 
@@ -2281,6 +2533,8 @@ void APDGameMode::RestartMatch()
 	ActivePickups.Reset();
 	SurvivalWave = 1;
 	bSurvivalWavePending = false;
+	ZoneScore = 0.f;
+	bWasInZone = false;
 	World->GetTimerManager().ClearTimer(SurvivalWaveTimer);
 	MatchElapsedSeconds = 0.f;
 	LastMatchTimeSeconds = 0.f;
@@ -2291,7 +2545,11 @@ void APDGameMode::RestartMatch()
 
 	SpawnVehicles();
 	SpawnTestBots();
-	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d requested=%d mode=%s"), TestBotCount, RequestedBotCount, IsSurvival() ? TEXT("survival") : TEXT("killtarget"));
+	if (IsHoldZone())
+	{
+		PickZoneCenter();
+	}
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d requested=%d mode=%s"), TestBotCount, RequestedBotCount, PDGameModeLogName(GameModeType));
 }
 
 void APDGameMode::UpdateVehicleTest(float DeltaSeconds)

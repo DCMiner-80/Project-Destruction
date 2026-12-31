@@ -1,5 +1,6 @@
 #include "FX/PDBullet.h"
 
+#include "Audio/PDAudioManagerComponent.h"
 #include "Combat/PDHealthComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -12,6 +13,7 @@
 #include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Movement/PDCharacter.h"
 #include "PDGameMode.h"
 #include "ProjectDestruction.h"
 #include "Weapons/PDWeaponComponent.h"
@@ -203,6 +205,14 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 
 	const float ImpactScale = Params.bShotgunPellet ? 0.6f : 1.f;
 	FPDFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, bPawnTarget ? FLinearColor(0.75f, 0.06f, 0.04f, 1.f) : Params.ImpactColor, ImpactScale, !bPawnTarget);
+	// Impact sound through the shooter's audio manager: body hit or wall hit.
+	if (const APDCharacter* ShooterChar = Cast<APDCharacter>(Shooter.Get()))
+	{
+		if (UPDAudioManagerComponent* Audio = ShooterChar->GetAudioManager())
+		{
+			Audio->PlayCue(bPawnTarget ? EPDAudioCue::ImpactFlesh : EPDAudioCue::ImpactWall, Hit.ImpactPoint, 1.f, 1.f);
+		}
+	}
 
 	// Saved now so logs never read the actor after it may be destroyed below.
 	const FString HitName = HitActor ? HitActor->GetName() : FString();

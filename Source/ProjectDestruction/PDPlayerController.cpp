@@ -15,6 +15,7 @@
 #include "UObject/ConstructorHelpers.h"
 #include "UI/PDHUDWidget.h"
 #include "Vehicles/PDVehicle.h"
+#include "Weapons/PDWeaponCatalog.h"
 #include "Weapons/PDWeaponComponent.h"
 
 namespace
@@ -63,13 +64,27 @@ namespace
 		PDRowMap = 8,
 		PDRowBots = 9,
 		PDRowDifficulty = 10,
-		PDRowDeveloperMode = 11,
-		PDRowControls = 12,
-		PDRowStats = 13,
-		PDRowRestart = 14,
-		PDRowQuit = 15,
-		PDRowCount = 16
+		PDRowStartWeapon = 11,
+		PDRowDeveloperMode = 12,
+		PDRowControls = 13,
+		PDRowStats = 14,
+		PDRowReset = 15,
+		PDRowRestart = 16,
+		PDRowQuit = 17,
+		PDRowCount = 18
 	};
+
+	/** Start screen row indices (stored in PauseMenuLines while bStartMenuOpen is true). */
+	enum EPDStartRow : int32
+	{
+		PDStartPlay = 0,
+		PDStartMap = 1,
+		PDStartGameMode = 2,
+		PDStartSettings = 3,
+		PDStartQuit = 4,
+		PDStartCount = 5
+	};
+
 
 	/** Playable maps for the Map (next match) row: asset name and menu label. */
 	struct FPDMapChoice
@@ -158,6 +173,17 @@ void APDPlayerController::BeginPlay()
 		SetInputMode(FInputModeGameOnly());
 		bShowMouseCursor = false;
 		CreateAndBindHUD();
+		// A map load with no URL options (or ?Start=1) shows the start screen first.
+		if (const UWorld* World = GetWorld())
+		{
+			if (const APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
+			{
+				if (GameMode->WantsStartMenu())
+				{
+					OpenStartMenu();
+				}
+			}
+		}
 	}
 }
 
@@ -542,7 +568,102 @@ void APDPlayerController::GetPauseMenuRowRect(const FVector2D& ViewportSize, int
 
 bool APDPlayerController::IsPauseActionRow(int32 Row) const
 {
-	return Row == PDRowResume || Row == PDRowControls || Row == PDRowStats || Row == PDRowRestart || Row == PDRowQuit;
+	if (bStartMenuOpen)
+	{
+		return Row == PDStartPlay || Row == PDStartSettings || Row == PDStartQuit;
+	}
+	return Row == PDRowResume || Row == PDRowControls || Row == PDRowStats || Row == PDRowReset || Row == PDRowRestart || Row == PDRowQuit;
+}
+
+FString APDPlayerController::GetPauseMenuTitle() const
+{
+	return bStartMenuOpen ? FString(TEXT("PROJECT DESTRUCTION")) : FString(TEXT("PAUSED"));
+}
+
+void APDPlayerController::RebuildStartMenuLines()
+{
+	const UWorld* World = GetWorld();
+	const APDGameMode* GameMode = Cast<APDGameMode>(World ? World->GetAuthGameMode() : nullptr);
+	PauseMenuLines.Reset();
+	PauseMenuLines.Add(TEXT("Play"));
+	PauseMenuLines.Add(FString::Printf(TEXT("Map: %s"), PDMapChoices[WrapMapIndex(SelectedMapIndex)].Label));
+	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode: %s"), GameMode ? PDGetGameModeLabel(GameMode->GetGameModeType()) : TEXT("Kill Target")));
+	PauseMenuLines.Add(TEXT("Settings"));
+	PauseMenuLines.Add(TEXT("Quit Game"));
+}
+
+void APDPlayerController::OpenStartMenu()
+{
+	if (bPauseMenuOpen)
+	{
+		return;
+	}
+	bPauseMenuOpen = true;
+	bStartMenuOpen = true;
+	bStatsPageOpen = false;
+	bControlsPageOpen = false;
+	bWaitingForKey = false;
+	ControlsPageIndex = 0;
+	PauseMenuItem = PDStartPlay;
+	FlushPressedKeys();
+	RebuildStartMenuLines();
+	bShowMouseCursor = true;
+	FInputModeGameAndUI InputMode;
+	InputMode.SetHideCursorDuringCapture(false);
+	InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+	SetInputMode(InputMode);
+	UGameplayStatics::SetGamePaused(this, true);
+	NotifyPauseMenuChanged();
+	UE_LOG(LogPD, Log, TEXT("PDStartMenu: start screen open rows=%d."), PauseMenuLines.Num());
+}
+
+void APDPlayerController::CloseStartMenu()
+{
+	bStartMenuOpen = false;
+	ClosePauseMenu();
+	UE_LOG(LogPD, Log, TEXT("PDStartMenu: start screen closed."));
+}
+
+void APDPlayerController::ResetAllSettings()
+{
+	MouseSensitivity = 1.f;
+	bInvertLookY = false;
+	FieldOfView = 90.f;
+	MasterVolume = 1.f;
+	RenderScalePercent = 100;
+	FpsCapIndex = 0;
+	SelectedMapIndex = 0;
+	if (GConfig)
+	{
+		GConfig->SetFloat(PDInputSection, PDSensitivityKey, MouseSensitivity, GGameUserSettingsIni);
+		GConfig->SetBool(PDInputSection, PDInvertYKey, bInvertLookY, GGameUserSettingsIni);
+		GConfig->SetFloat(PDInputSection, PDFieldOfViewKey, FieldOfView, GGameUserSettingsIni);
+		GConfig->SetFloat(PDInputSection, PDVolumeKey, MasterVolume, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+	SaveVideoOptions();
+	SaveMapSelection();
+	for (int32 Index = 0; Index < KeyBindings.Num(); ++Index)
+	{
+		if (KeyBindings[Index].Key != KeyBindings[Index].DefaultKey)
+		{
+			if (!ApplyKeyBinding(Index, KeyBindings[Index].DefaultKey))
+			{
+				KeyBindings[Index].Key = KeyBindings[Index].DefaultKey;
+			}
+			SaveKeyBinding(Index);
+		}
+	}
+	ApplyFieldOfView();
+	ApplyMasterVolume();
+	if (UWorld* World = GetWorld())
+	{
+		if (APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
+		{
+			GameMode->ResetGameSettings();
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDInput: settings reset to defaults."));
 }
 
 // ------------------------------------------------------------------ Pause / settings menu
@@ -579,7 +700,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 				}
 				return true;
 			}
-			if (Key == EKeys::Escape)
+			if (Key == EKeys::Escape || Key == EKeys::Gamepad_FaceButton_Right)
 			{
 				if (bPressed)
 				{
@@ -593,7 +714,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 			}
 			if (bPressed || bRepeat)
 			{
-				if (Key == EKeys::Up || Key == EKeys::W)
+				if (Key == EKeys::Up || Key == EKeys::W || Key == EKeys::Gamepad_DPad_Up)
 				{
 					if (bPressed)
 					{
@@ -603,7 +724,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 					}
 					return true;
 				}
-				if (Key == EKeys::Down || Key == EKeys::S)
+				if (Key == EKeys::Down || Key == EKeys::S || Key == EKeys::Gamepad_DPad_Down)
 				{
 					if (bPressed)
 					{
@@ -613,7 +734,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 					}
 					return true;
 				}
-				if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+				if (Key == EKeys::Enter || Key == EKeys::SpaceBar || Key == EKeys::Gamepad_FaceButton_Bottom)
 				{
 					if (bPressed)
 					{
@@ -638,12 +759,19 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 			}
 			return true;
 		}
-		if (Key == EKeys::Escape)
+		if (Key == EKeys::Escape || Key == EKeys::Gamepad_FaceButton_Right || Key == EKeys::Gamepad_Special_Right)
 		{
 			if (bPressed)
 			{
 				UE_LOG(LogPD, Log, TEXT("PDPause: Escape close."));
-				ClosePauseMenu();
+				if (bStartMenuOpen)
+				{
+					CloseStartMenu();
+				}
+				else
+				{
+					ClosePauseMenu();
+				}
 			}
 			return true;
 		}
@@ -657,7 +785,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 		}
 		if (bPressed || bRepeat)
 		{
-			if (Key == EKeys::Up || Key == EKeys::W)
+			if (Key == EKeys::Up || Key == EKeys::W || Key == EKeys::Gamepad_DPad_Up)
 			{
 				if (bPressed)
 				{
@@ -665,7 +793,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 				}
 				return true;
 			}
-			if (Key == EKeys::Down || Key == EKeys::S)
+			if (Key == EKeys::Down || Key == EKeys::S || Key == EKeys::Gamepad_DPad_Down)
 			{
 				if (bPressed)
 				{
@@ -673,7 +801,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 				}
 				return true;
 			}
-			if (Key == EKeys::Left || Key == EKeys::A)
+			if (Key == EKeys::Left || Key == EKeys::A || Key == EKeys::Gamepad_DPad_Left)
 			{
 				if (bPressed)
 				{
@@ -681,7 +809,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 				}
 				return true;
 			}
-			if (Key == EKeys::Right || Key == EKeys::D)
+			if (Key == EKeys::Right || Key == EKeys::D || Key == EKeys::Gamepad_DPad_Right)
 			{
 				if (bPressed)
 				{
@@ -689,7 +817,7 @@ bool APDPlayerController::InputKey(const FInputKeyParams& Params)
 				}
 				return true;
 			}
-			if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+			if (Key == EKeys::Enter || Key == EKeys::SpaceBar || Key == EKeys::Gamepad_FaceButton_Bottom)
 			{
 				if (bPressed)
 				{
@@ -734,6 +862,7 @@ void APDPlayerController::OpenPauseMenu()
 		return;
 	}
 	bPauseMenuOpen = true;
+	bStartMenuOpen = false;
 	bStatsPageOpen = false;
 	bControlsPageOpen = false;
 	bWaitingForKey = false;
@@ -759,6 +888,7 @@ void APDPlayerController::ClosePauseMenu()
 		return;
 	}
 	bPauseMenuOpen = false;
+	bStartMenuOpen = false;
 	bStatsPageOpen = false;
 	bControlsPageOpen = false;
 	bWaitingForKey = false;
@@ -856,7 +986,7 @@ void APDPlayerController::HandlePauseMenuClick()
 	}
 	UE_LOG(LogPD, Log, TEXT("PDPause: click at (%.0f,%.0f) viewport %dx%d."), MouseX, MouseY, ViewX, ViewY);
 	const FVector2D ViewSize(static_cast<float>(ViewX), static_cast<float>(ViewY));
-	for (int32 Row = 0; Row < PDRowCount && Row < PauseMenuLines.Num(); ++Row)
+	for (int32 Row = 0; Row < PauseMenuLines.Num(); ++Row)
 	{
 		FVector2D Min;
 		FVector2D Max;
@@ -915,13 +1045,22 @@ void APDPlayerController::RebuildPauseMenuLines()
 		const int32 FpsCap = PDFpsCapOptions[FMath::Clamp(FpsCapIndex, 0, PDFpsCapOptionCount - 1)];
 		PauseMenuLines.Add(FpsCap > 0 ? FString::Printf(TEXT("FPS Limit: %d"), FpsCap) : FString(TEXT("FPS Limit: Off")));
 	}
-	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode (next match): %s"), (GameMode && GameMode->IsSurvival()) ? TEXT("Survival") : TEXT("Kill Target")));
+	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode (next match): %s"), GameMode ? PDGetGameModeLabel(GameMode->GetGameModeType()) : TEXT("Kill Target")));
 	PauseMenuLines.Add(FString::Printf(TEXT("Map (next match): %s"), PDMapChoices[WrapMapIndex(SelectedMapIndex)].Label));
 	PauseMenuLines.Add(FString::Printf(TEXT("Bots (next match): %d"), BotCount));
 	PauseMenuLines.Add(FString::Printf(TEXT("Difficulty: %s"), PDGetDifficultyName(DifficultyIndex)));
-	PauseMenuLines.Add(FString::Printf(TEXT("Developer Mode: %s"), (GameMode && GameMode->IsDeveloperMode()) ? TEXT("On") : TEXT("Off")));
+	{
+		TArray<FPDWeaponConfig> Catalog;
+		PDWeaponCatalog::BuildDefaultLoadout(Catalog);
+		const int32 Unlocked = GameMode ? GameMode->GetUnlockedWeaponCount() : 3;
+		const int32 WeaponIndex = GameMode ? FMath::Clamp(GameMode->GetStartWeaponIndex(), 0, FMath::Max(0, Unlocked - 1)) : 0;
+		const FString WeaponName = Catalog.IsValidIndex(WeaponIndex) ? Catalog[WeaponIndex].DisplayName : FString(TEXT("M4A1 Assault Rifle"));
+		PauseMenuLines.Add(FString::Printf(TEXT("Start Weapon: %s  (%d/%d unlocked)"), *WeaponName, Unlocked, Catalog.Num()));
+	}
+	PauseMenuLines.Add(FString::Printf(TEXT("Developer Mode: %s"), (GameMode && GameMode->IsDeveloperMode()) ? TEXT("On (player takes no damage)") : TEXT("Off")));
 	PauseMenuLines.Add(TEXT("Controls (Key Bindings)"));
 	PauseMenuLines.Add(TEXT("Show Stats"));
+	PauseMenuLines.Add(TEXT("Reset Settings"));
 	PauseMenuLines.Add(TEXT("Restart Match"));
 	PauseMenuLines.Add(TEXT("Quit Game"));
 }
@@ -932,7 +1071,8 @@ void APDPlayerController::MovePauseSelection(int32 Direction)
 	{
 		return;
 	}
-	PauseMenuItem = (PauseMenuItem + Direction + PDRowCount) % PDRowCount;
+	const int32 Count = FMath::Max(1, PauseMenuLines.Num());
+	PauseMenuItem = (PauseMenuItem + Direction + Count) % Count;
 	NotifyPauseMenuChanged();
 }
 
@@ -940,6 +1080,32 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 {
 	const UWorld* World = GetWorld();
 	APDGameMode* GameMode = Cast<APDGameMode>(World ? World->GetAuthGameMode() : nullptr);
+	if (bStartMenuOpen)
+	{
+		switch (PauseMenuItem)
+		{
+		case PDStartMap:
+			if (Direction != 0)
+			{
+				SelectedMapIndex = WrapMapIndex(SelectedMapIndex + Direction);
+				SaveMapSelection();
+				UE_LOG(LogPD, Log, TEXT("PDInput: Map=%s"), PDMapChoices[SelectedMapIndex].AssetName);
+			}
+			break;
+		case PDStartGameMode:
+			if (GameMode && Direction != 0)
+			{
+				const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % 3 + 3) % 3;
+				GameMode->SetGameModeType(static_cast<EPDGameModeType>(Next));
+			}
+			break;
+		default:
+			break;
+		}
+		RebuildStartMenuLines();
+		NotifyPauseMenuChanged();
+		return;
+	}
 	switch (PauseMenuItem)
 	{
 	case PDRowSensitivity:
@@ -995,7 +1161,8 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 	case PDRowGameMode:
 		if (GameMode && Direction != 0)
 		{
-			GameMode->SetGameModeType(GameMode->IsSurvival() ? EPDGameModeType::KillTarget : EPDGameModeType::Survival);
+			const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % 3 + 3) % 3;
+			GameMode->SetGameModeType(static_cast<EPDGameModeType>(Next));
 		}
 		break;
 	case PDRowMap:
@@ -1022,6 +1189,12 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 			UE_LOG(LogPD, Log, TEXT("PDPause: difficulty hint: %s"), PDGetDifficultyPauseHint(Next));
 		}
 		break;
+	case PDRowStartWeapon:
+		if (GameMode && Direction != 0)
+		{
+			GameMode->SetStartWeaponIndex(GameMode->GetStartWeaponIndex() + Direction);
+		}
+		break;
 	case PDRowDeveloperMode:
 		if (GameMode && Direction != 0)
 		{
@@ -1039,6 +1212,29 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 void APDPlayerController::ActivatePauseItem()
 {
 	UE_LOG(LogPD, Log, TEXT("PDPause: activate row %d (%s)."), PauseMenuItem, PauseMenuLines.IsValidIndex(PauseMenuItem) ? *PauseMenuLines[PauseMenuItem] : TEXT("?"));
+	if (bStartMenuOpen)
+	{
+		switch (PauseMenuItem)
+		{
+		case PDStartPlay:
+			CloseStartMenu();
+			break;
+		case PDStartSettings:
+			bStartMenuOpen = false;
+			PauseMenuItem = PDRowResume;
+			RebuildPauseMenuLines();
+			NotifyPauseMenuChanged();
+			UE_LOG(LogPD, Log, TEXT("PDStartMenu: settings page open."));
+			break;
+		case PDStartQuit:
+			UE_LOG(LogPD, Log, TEXT("PDPause: quit game requested"));
+			UKismetSystemLibrary::QuitGame(this, this, EQuitPreference::Quit, false);
+			break;
+		default:
+			break;
+		}
+		return;
+	}
 	switch (PauseMenuItem)
 	{
 	case PDRowResume:
@@ -1054,6 +1250,11 @@ void APDPlayerController::ActivatePauseItem()
 		break;
 	case PDRowStats:
 		bStatsPageOpen = !bStatsPageOpen;
+		RebuildPauseMenuLines();
+		NotifyPauseMenuChanged();
+		break;
+	case PDRowReset:
+		ResetAllSettings();
 		RebuildPauseMenuLines();
 		NotifyPauseMenuChanged();
 		break;
@@ -1087,8 +1288,13 @@ void APDPlayerController::RestartMatch()
 	if (!CurrentMap.EndsWith(SelectedMap))
 	{
 		const FString MapPath = FString::Printf(TEXT("/Game/PD/Maps/%s"), *SelectedMap);
-		const FString TravelOptions = PendingTravelOptions;
+		FString TravelOptions = PendingTravelOptions;
 		PendingTravelOptions.Reset();
+		// The new map starts playing at once: Start=0 suppresses the start screen on the map load.
+		if (!TravelOptions.Contains(TEXT("Start=")))
+		{
+			TravelOptions += TravelOptions.IsEmpty() ? TEXT("Start=0") : TEXT("?Start=0");
+		}
 		UE_LOG(LogPD, Log, TEXT("PDMatch: loading map %s (was %s)."), *SelectedMap, *CurrentMap);
 		UGameplayStatics::OpenLevel(this, FName(*MapPath), true, TravelOptions);
 		return;
@@ -1153,6 +1359,7 @@ void APDPlayerController::CreateAndBindHUD()
 		if (APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
 		{
 			GameMode->ApplyDeveloperModeToPlayer();
+			GameMode->ApplyStartWeaponToPlayer();
 		}
 	}
 }

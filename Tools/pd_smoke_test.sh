@@ -3,8 +3,9 @@
 # then a short match session (kill target 1, test kill at 2 s), a vehicle self-test session, a developer
 # mode self-test session, a showcase bot session, a survival mode session, a RestartTest session, a
 # melee Rusher session, a UI test session (HUD, pause menu, stats page and end screen screenshots) and a
-# map switch session (the Map row loads PD_ManhattanNight).
-# 75 checks in total (26 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 5 map).
+# map switch session (the Map row loads PD_ManhattanNight), a start screen session (?Start=1) and a
+# Hold Zone session (?Mode=2).
+# 82 checks in total (27 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 6 map, 2 start, 3 zone).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
@@ -16,6 +17,8 @@
 # UI run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?UITest=1 ?AutoQuit=16 (saves Saved/Screenshots/PDUIHud.png, PDUIMenu.png, PDUIStats.png and PDUIEnd.png, then ends the survival match).
 # Review run hooks: ?Bots=2 ?Mode=0 ?ReviewTest=1 ?AutoQuit=10 (Restart from the pause menu closes menu, stats page, cursor and pause; one blast destroys a vehicle and scores 250 once; Reload R -> T -> R; controls page opens and closes; logs PDReview: SELFTEST PASS/FAIL).
 # Map run hooks: /Game/PD/Maps/PD_BattleMap?Bots=0?MapTest=1?AutoQuit=15 (selects Manhattan Night in the Map row at 2.5 s and restarts; the new map loads with ?AutoQuit=6).
+# Start screen run hooks: /Game/PD/Maps/PD_BattleMap?Start=1 (the map load opens the start screen and pauses; the script stops the game after 8 s).
+# Hold Zone run hooks: /Game/PD/Maps/PD_BattleMap?Bots=1?Mode=2?AutoQuit=8 (Hold Zone mode picks the zone center on the map).
 # Usage: Tools/pd_smoke_test.sh [seconds]   (default 45)
 # Exit code 0 = all checks passed, 1 = at least one check failed.
 set -u
@@ -58,7 +61,8 @@ check     "weapon 17/17 equipped"   "PDWeapon equipped .* \[17/17\]"
 check     "bullets hit"             "PDBullet: hit "
 check     "hit zones and falloff"   "PDBullet: hit .* zone=(head|torso|limb|none) falloff=[0-9.]+ dmg="
 check     "gunshots per sound class" "PDAudio: gunfire class=[0-7] firstPerson=[01]"
-check     "sound cue table loaded"  "PDAudio: default cue table entries=19"
+check     "sound cue table loaded"  "PDAudio: default cue table entries=21"
+check     "start weapon unlocked"   "PDGameMode: start weapon slot=[0-9]+ \\(([3-9]|1[0-7])/17 unlocked\\)"
 check     "explosive bullet"        "PDBullet: explosive hit"
 check     "bots seek player"        "PDBotAIController: .* seeking player"
 check     "bots fire"               "BTTask_PDFireAtTarget: .* fired a bullet"
@@ -347,6 +351,7 @@ echo "Map log: $MAPLOG ($(wc -l < "$MAPLOG" 2>/dev/null || echo 0) lines, ran ${
 check     "map test selects Manhattan" "PDMapTest: map selection 1 \(Manhattan Night\), restart requested" "$MAPLOG"
 check     "map switch loads new map"   "PDMatch: loading map PD_ManhattanNight" "$MAPLOG"
 check     "new map game mode starts"   "APDGameMode: init done, map=PD_ManhattanNight" "$MAPLOG"
+check     "night ambient on new map"   "PDGameMode: night ambient started on PD_ManhattanNight" "$MAPLOG"
 TOTAL=$((TOTAL + 1))
 if [ "$mpkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$MAPLOG"; then
   echo "PASS  map run exits by AutoQuit"; PASSED=$((PASSED + 1))
@@ -354,6 +359,43 @@ else
   echo "FAIL  map run exits by AutoQuit"; FAIL=1
 fi
 check_not "map run no errors"       "Error: " "$MAPLOG"
+
+# Twelfth short run: start screen (?Start=1 opens the start menu; the world is paused, so the script waits for the log line and stops the game).
+START_DUR=45
+STARTLOG="$(cygpath -u "$TEMP")/pd_smoke_start.log"
+rm -f "$STARTLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Start=1" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$STARTLOG")" >/dev/null 2>&1 &
+STPID=$!
+stwaited=0
+while kill -0 "$STPID" 2>/dev/null && [ "$stwaited" -lt $START_DUR ] && ! grep -q "PDStartMenu: start screen open" "$STARTLOG" 2>/dev/null; do sleep 1; stwaited=$((stwaited + 1)); done
+sleep 1
+if kill -0 "$STPID" 2>/dev/null; then kill -9 "$STPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; fi
+
+echo "Start screen log: $STARTLOG ($(wc -l < "$STARTLOG" 2>/dev/null || echo 0) lines, ran ${stwaited}s)"
+check     "start screen open"       "PDStartMenu: start screen open rows=5" "$STARTLOG"
+check_not "start run no errors"     "Error: " "$STARTLOG"
+
+# Thirteenth short run: Hold Zone mode (?Mode=2 picks the zone center on the map).
+ZONE_DUR=8
+ZONELOG="$(cygpath -u "$TEMP")/pd_smoke_zone.log"
+rm -f "$ZONELOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=1?Mode=2?AutoQuit=$ZONE_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$ZONELOG")" >/dev/null 2>&1 &
+ZPID=$!
+zwaited=0
+while kill -0 "$ZPID" 2>/dev/null && [ "$zwaited" -lt $((ZONE_DUR + 60)) ]; do sleep 1; zwaited=$((zwaited + 1)); done
+zkilled=0
+if kill -0 "$ZPID" 2>/dev/null; then kill -9 "$ZPID" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; zkilled=1; fi
+
+echo "Hold zone log: $ZONELOG ($(wc -l < "$ZONELOG" 2>/dev/null || echo 0) lines, ran ${zwaited}s)"
+check     "hold zone mode selected" "APDGameMode: Mode option '2' -> Hold Zone" "$ZONELOG"
+check     "hold zone picked"        "PDGameMode: hold zone at \\(" "$ZONELOG"
+check_not "zone run no errors"      "Error: " "$ZONELOG"
 
 echo "Checks passed: $PASSED/$TOTAL"
 if [ "$FAIL" -eq 0 ]; then
@@ -371,5 +413,7 @@ else
   echo "UI log: $UILOG"
   echo "Review log: $RVLOG"
   echo "Map log: $MAPLOG"
+  echo "Start screen log: $STARTLOG"
+  echo "Hold zone log: $ZONELOG"
 fi
 exit "$FAIL"

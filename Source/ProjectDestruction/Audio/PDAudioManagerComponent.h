@@ -31,7 +31,9 @@ enum class EPDAudioCue : uint8
 	LowHealth,
 	WaveStart,
 	WaveClear,
-	Pickup
+	Pickup,
+	ImpactWall,
+	ImpactFlesh
 };
 
 /** Per-cue sound and variation settings. */
@@ -59,7 +61,7 @@ struct FPDAudioCueSettings
 namespace PDAudioCues
 {
 	/** Number of entries in EPDAudioCue. Used to size the fixed retrigger-guard array. Keep the enum above and this in sync. */
-	inline constexpr int32 Count = static_cast<int32>(EPDAudioCue::Pickup) + 1;
+	inline constexpr int32 Count = static_cast<int32>(EPDAudioCue::ImpactFlesh) + 1;
 }
 
 /**

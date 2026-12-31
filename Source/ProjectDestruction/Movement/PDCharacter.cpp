@@ -8,12 +8,14 @@
 #include "Engine/DamageEvents.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
+#include "EnhancedActionKeyMapping.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/PlayerController.h"
 #include "InputAction.h"
 #include "InputCoreTypes.h"
 #include "InputMappingContext.h"
+#include "InputModifiers.h"
 #include "Movement/PDCharacterMovementComponent.h"
 #include "PDGameMode.h"
 #include "PDPlayerController.h"
@@ -128,13 +130,13 @@ void APDCharacter::Tick(float DeltaSeconds)
 			const APDPlayerController* PDController = Cast<APDPlayerController>(PC);
 			const FKey MOABKey = PDController ? PDController->GetMOABKey() : EKeys::B;
 			const FKey VehicleKey = PDController ? PDController->GetVehicleKey() : EKeys::F;
-			if (PC->WasInputKeyJustPressed(MOABKey))
+			if (PC->WasInputKeyJustPressed(MOABKey) || PC->WasInputKeyJustPressed(EKeys::Gamepad_Special_Left))
 			{
 				Input_MOABStarted(FInputActionValue());
 			}
 
 			// Vehicle key: enter the nearest free vehicle (exit while driving / flying is polled by APDVehicle).
-			if (PC->WasInputKeyJustPressed(VehicleKey))
+			if (PC->WasInputKeyJustPressed(VehicleKey) || PC->WasInputKeyJustPressed(EKeys::Gamepad_DPad_Left))
 			{
 				APDVehicle::TryEnterNearest(this, PC);
 			}
@@ -206,6 +208,56 @@ void APDCharacter::PawnClientRestart()
 			}
 		}
 	}
+	AddGamepadMappingContext();
+}
+
+void APDCharacter::AddGamepadMappingContext()
+{
+	APlayerController* PC = Cast<APlayerController>(GetController());
+	UEnhancedInputLocalPlayerSubsystem* Subsystem = PC ? ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()) : nullptr;
+	if (Subsystem == nullptr)
+	{
+		return;
+	}
+	if (GamepadMappingContext == nullptr)
+	{
+		GamepadMappingContext = NewObject<UInputMappingContext>(this, TEXT("PDGamepadMappingContext"));
+		UInputMappingContext* Context = GamepadMappingContext;
+		// 1D stick axes on 2D actions: swizzle YXZ moves the axis value to Y; stick up is positive.
+		auto AddStick = [Context](UInputAction* Action, const FKey& XKey, const FKey& YKey)
+		{
+			if (Action == nullptr)
+			{
+				return;
+			}
+			Context->MapKey(Action, XKey);
+			FEnhancedActionKeyMapping& YMap = Context->MapKey(Action, YKey);
+			UInputModifierSwizzleAxis* Swizzle = NewObject<UInputModifierSwizzleAxis>(Context);
+			Swizzle->Order = EInputAxisSwizzle::YXZ;
+			YMap.Modifiers.Add(Swizzle);
+		};
+		auto AddButton = [Context](UInputAction* Action, const FKey& Key)
+		{
+			if (Action != nullptr)
+			{
+				Context->MapKey(Action, Key);
+			}
+		};
+		AddStick(IA_Move, EKeys::Gamepad_LeftX, EKeys::Gamepad_LeftY);
+		AddStick(IA_Look, EKeys::Gamepad_RightX, EKeys::Gamepad_RightY);
+		AddButton(IA_Jump, EKeys::Gamepad_FaceButton_Bottom);
+		AddButton(IA_Sprint, EKeys::Gamepad_LeftThumbstick);
+		AddButton(IA_Slide, EKeys::Gamepad_FaceButton_Right);
+		AddButton(IA_Dive, EKeys::Gamepad_DPad_Right);
+		AddButton(IA_Prone, EKeys::Gamepad_DPad_Down);
+		AddButton(IA_Fire, EKeys::Gamepad_RightTrigger);
+		AddButton(IA_Aim, EKeys::Gamepad_LeftTrigger);
+		AddButton(IA_Reload, EKeys::Gamepad_FaceButton_Left);
+		AddButton(IA_Tactical, EKeys::Gamepad_LeftShoulder);
+		AddButton(IA_Lethal, EKeys::Gamepad_RightShoulder);
+		AddButton(IA_SwapWeapon, EKeys::Gamepad_FaceButton_Top);
+	}
+	Subsystem->AddMappingContext(GamepadMappingContext, DefaultMappingPriority);
 }
 
 bool APDCharacter::RebindInputKey(const FName& ActionName, const FKey& OldKey, const FKey& NewKey)

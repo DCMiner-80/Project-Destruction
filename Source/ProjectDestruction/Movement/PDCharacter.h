@@ -237,6 +237,13 @@ private:
 	/** Lets the weapon view model build its parts (player pawn) or stay hidden (AI bot). */
 	void RefreshWeaponViewModel();
 
+	/** Adds the runtime gamepad mapping context (left stick move, right stick look, triggers fire/aim, face buttons, D-pad). */
+	void AddGamepadMappingContext();
+
+	/** Runtime gamepad mapping context built in C++ (no extra asset). */
+	UPROPERTY(Transient)
+	TObjectPtr<UInputMappingContext> GamepadMappingContext;
+
 	bool bIsDead = false;
 
 	/** Respawn timer for the player pawn after death. */

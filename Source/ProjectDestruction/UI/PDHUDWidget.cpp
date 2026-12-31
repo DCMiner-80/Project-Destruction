@@ -165,7 +165,7 @@ void UPDHUDWidget::RefreshTimedHUD()
 	const int32 Score = GameMode ? GameMode->GetPlayerScore() : 0;
 	const int32 ComboCount = GameMode ? GameMode->GetComboCount() : 0;
 	const int32 PopupCount = GameMode ? GameMode->GetScorePopups().Num() : 0;
-	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
+	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
 		Kills, ElapsedSeconds, MOABSeconds, PhaseIndex, Target,
 		PDController && PDController->IsPauseMenuOpen() ? 1 : 0,
 		PDController ? PDController->GetPauseMenuItem() : 0,
@@ -177,7 +177,10 @@ void UPDHUDWidget::RefreshTimedHUD()
 		PDController && PDController->IsStatsPageOpen() ? 1 : 0,
 		PDController && PDController->IsControlsPageOpen() ? 1 : 0,
 		PDController ? PDController->GetControlsPageIndex() : 0,
-		PDController && PDController->IsWaitingForKey() ? 1 : 0);
+		PDController && PDController->IsWaitingForKey() ? 1 : 0,
+		PDController && PDController->IsStartMenuOpen() ? 1 : 0,
+		GameMode ? static_cast<int32>(GameMode->GetGameModeType()) : 0,
+		GameMode ? GameMode->GetZoneScore() : 0);
 
 	// Low-health warning: a short 2D beep from the bound character's audio manager (retrigger guard keeps it to once a second).
 	if (World != nullptr && BoundCharacter.IsValid() && !bHUDDead && HUDMaxHealth > 0.f && HUDHealth > 0.f
@@ -457,6 +460,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 	const float MatchElapsed = GameMode ? GameMode->GetMatchElapsedSeconds() : 0.f;
 	const int32 PlayerScore = GameMode ? GameMode->GetPlayerScore() : 0;
 	const bool bSurvivalMode = GameMode != nullptr && GameMode->IsSurvival();
+	const bool bHoldZoneMode = GameMode != nullptr && GameMode->IsHoldZone();
 	const int32 SurvivalWave = GameMode ? GameMode->GetSurvivalWave() : 0;
 
 	// ---- Weapon name and slot (above the ammo counter) ----
@@ -468,11 +472,23 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 
 		// Match status sits right above the weapon name, right-aligned: kills toward the target and elapsed time.
 		const int32 MatchSeconds = FMath::Max(0, FMath::FloorToInt(MatchElapsed));
-		const FString KillsText = bSurvivalMode
-			? FString::Printf(TEXT("KILLS  %d    WAVE  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, SurvivalWave, PlayerScore, MatchSeconds / 60, MatchSeconds % 60)
-			: (KillTarget > 0
-				? FString::Printf(TEXT("KILLS  %d / %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, KillTarget, PlayerScore, MatchSeconds / 60, MatchSeconds % 60)
-				: FString::Printf(TEXT("KILLS  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, PlayerScore, MatchSeconds / 60, MatchSeconds % 60));
+		FString KillsText;
+		if (bSurvivalMode)
+		{
+			KillsText = FString::Printf(TEXT("KILLS  %d    WAVE  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, SurvivalWave, PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
+		}
+		else if (bHoldZoneMode)
+		{
+			KillsText = FString::Printf(TEXT("ZONE  %d / %d    SCORE  %d    TIME  %d:%02d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore(), PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
+		}
+		else if (KillTarget > 0)
+		{
+			KillsText = FString::Printf(TEXT("KILLS  %d / %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, KillTarget, PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
+		}
+		else
+		{
+			KillsText = FString::Printf(TEXT("KILLS  %d    SCORE  %d    TIME  %d:%02d"), PlayerKills, PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
+		}
 		const FVector2f KillsSize = MeasureText(KillsText, SmallFont);
 		DrawTextShadowed(KillsText, RightX - KillsSize.X, LocalSize.Y - 132.f * UIScale, SmallFont, PlayerKills > 0 ? HUDColorWhite : HUDColorDim);
 
@@ -519,6 +535,43 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			: FString::Printf(TEXT("G FRAG x%d   Q STICKY x%d"), HUDLethalCharges, HUDTacticalCharges);
 		const FString EquipText = FString::Printf(TEXT("%s   %s   WHEEL / 1-0: SWITCH GUN"), *ChargesText, *MOABText);
 		DrawTextShadowed(EquipText, BarX, BarY - 52.f * UIScale, SmallFont, MOABColor);
+	}
+
+	// ---- Hold the zone objective: top-centre readout and a diamond marker on the zone ----
+	if (GameMode != nullptr && PDController != nullptr && bHoldZoneMode && MatchPhase == EPDMatchPhase::Playing)
+	{
+		const FVector ZoneCenter = GameMode->GetZoneCenter();
+		const float ZoneRadius = GameMode->GetZoneRadius();
+		const APawn* PlayerPawn = PDController->GetPawn();
+		const float ZoneDistance = PlayerPawn ? FVector::Dist2D(PlayerPawn->GetActorLocation(), ZoneCenter) : 0.f;
+		const bool bInZone = PlayerPawn != nullptr && ZoneDistance <= ZoneRadius;
+		const FString ZoneText = bInZone
+			? FString::Printf(TEXT("HOLD THE ZONE  -  IN ZONE  -  %d / %d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore())
+			: FString::Printf(TEXT("HOLD THE ZONE  -  %dm  -  %d / %d"), FMath::RoundToInt(FMath::Max(0.f, ZoneDistance - ZoneRadius) / 100.f), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore());
+		const FVector2f ZoneTextSize = MeasureText(ZoneText, SmallFont);
+		const float ZoneTextY = 30.f * UIScale + (bDevMode ? 34.f * UIScale : 0.f);
+		DrawBox(Center.X - ZoneTextSize.X * 0.5f - 10.f * UIScale, ZoneTextY - 4.f * UIScale, ZoneTextSize.X + 20.f * UIScale, ZoneTextSize.Y + 8.f * UIScale, HUDColorBacking);
+		DrawTextShadowed(ZoneText, Center.X - ZoneTextSize.X * 0.5f, ZoneTextY, SmallFont, bInZone ? HUDColorHeadshot : HUDColorWhite);
+
+		FVector2D ZoneScreen;
+		if (PDController->ProjectWorldLocationToScreen(ZoneCenter + FVector(0.f, 0.f, 140.f), ZoneScreen, false))
+		{
+			int32 ViewportX = 0;
+			int32 ViewportY = 0;
+			PDController->GetViewportSize(ViewportX, ViewportY);
+			const float ScaleX = ViewportX > 0 ? LocalSize.X / static_cast<float>(ViewportX) : 1.f;
+			const float ScaleY = ViewportY > 0 ? LocalSize.Y / static_cast<float>(ViewportY) : 1.f;
+			const FVector2f ZonePoint(static_cast<float>(ZoneScreen.X) * ScaleX, static_cast<float>(ZoneScreen.Y) * ScaleY);
+			const float Diamond = 10.f * UIScale;
+			TArray<FVector2f> DiamondPoints;
+			DiamondPoints.Add(FVector2f(ZonePoint.X, ZonePoint.Y - Diamond));
+			DiamondPoints.Add(FVector2f(ZonePoint.X + Diamond, ZonePoint.Y));
+			DiamondPoints.Add(FVector2f(ZonePoint.X, ZonePoint.Y + Diamond));
+			DiamondPoints.Add(FVector2f(ZonePoint.X - Diamond, ZonePoint.Y));
+			DiamondPoints.Add(FVector2f(ZonePoint.X, ZonePoint.Y - Diamond));
+			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2, AllottedGeometry.ToPaintGeometry(), DiamondPoints, ESlateDrawEffect::None, HUDColorShadow, true, FMath::Max(4.f * UIScale, 2.5f));
+			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 3, AllottedGeometry.ToPaintGeometry(), DiamondPoints, ESlateDrawEffect::None, bInZone ? HUDColorHeadshot : HUDColorReload, true, FMath::Max(2.f * UIScale, 1.5f));
+		}
 	}
 
 	// ---- Control hints for the first seconds of a match (keys follow the Controls page) ----
@@ -606,13 +659,17 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		};
 
 		float EndY = LocalSize.Y * 0.22f;
-		DrawEndCentered(bSurvivalMode ? TEXT("SURVIVAL OVER") : TEXT("MATCH COMPLETE"), EndY, EndTitleFont, EndGold);
+		DrawEndCentered(bSurvivalMode ? TEXT("SURVIVAL OVER") : (bHoldZoneMode ? TEXT("ZONE HELD") : TEXT("MATCH COMPLETE")), EndY, EndTitleFont, EndGold);
 		EndY += MeasureText(TEXT("MATCH COMPLETE"), EndTitleFont).Y + 24.f * UIScale;
 
 		const int32 LastTime = FMath::Max(0, FMath::FloorToInt(GameMode->GetLastMatchTimeSeconds()));
 		if (bSurvivalMode)
 		{
 			DrawEndCentered(FString::Printf(TEXT("Wave  %d    Kills  %d"), SurvivalWave, PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		}
+		else if (bHoldZoneMode)
+		{
+			DrawEndCentered(FString::Printf(TEXT("Zone score  %d / %d    Kills  %d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore(), PlayerKills), EndY, EndRowFont, HUDColorWhite);
 		}
 		else
 		{
@@ -633,7 +690,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			DrawEndCentered(FString::Printf(TEXT("Best wave  %d"), GameMode->GetBestWave()), EndY, EndRowFont, HUDColorDim);
 			EndY += 38.f * UIScale;
 		}
-		else
+		else if (!bHoldZoneMode)
 		{
 			DrawEndCentered(FString::Printf(TEXT("Best kills  %d"), GameMode->GetBestKills()), EndY, EndRowFont, HUDColorDim);
 			EndY += 38.f * UIScale;
@@ -725,7 +782,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		}
 		else
 		{
-			DrawMenuCentered(TEXT("PAUSED"), MenuY, MenuTitleFont, HUDColorWhite);
+			DrawMenuCentered(PDController->GetPauseMenuTitle(), MenuY, MenuTitleFont, HUDColorWhite);
 
 			// Row positions come from the controller so mouse clicks hit the same rows that are drawn here.
 			const TArray<FString>& MenuLines = PDController->GetPauseMenuLines();

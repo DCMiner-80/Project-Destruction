@@ -10,6 +10,7 @@ class AController;
 class APlayerController;
 class APDCharacter;
 class APDHealthPickup;
+class UAudioComponent;
 enum class EPDAudioCue : uint8;
 
 /** Bot difficulty preset. APDBotAIController scales reaction time, aim spread and damage from it. */
@@ -29,13 +30,17 @@ enum class EPDMatchPhase : uint8
 	Ended
 };
 
-/** Match type: KillTarget (first to the kill target) or Survival (endless bot waves until the player dies). */
+/** Match type: KillTarget (first to the kill target), Survival (endless bot waves until the player dies) or HoldZone (stand in the marked zone to score). */
 UENUM(BlueprintType)
 enum class EPDGameModeType : uint8
 {
 	KillTarget = 0,
-	Survival = 1
+	Survival = 1,
+	HoldZone = 2
 };
+
+/** Menu label of a game mode: "Kill Target", "Survival" or "Hold Zone". */
+PROJECTDESTRUCTION_API const TCHAR* PDGetGameModeLabel(EPDGameModeType Type);
 
 /** One bot owned by the game mode: spawn transform, archetype and live pawn (for respawn waves). Plain C++ data. */
 struct FPDBotSlot
@@ -148,6 +153,21 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	bool IsSurvival() const { return GameModeType == EPDGameModeType::Survival; }
+
+	UFUNCTION(BlueprintPure, Category = "PD|Match")
+	bool IsHoldZone() const { return GameModeType == EPDGameModeType::HoldZone; }
+
+	/** Hold-the-zone objective: radius of the zone (cm). */
+	static constexpr float HoldZoneRadius = 420.f;
+
+	/** Hold-the-zone objective: world center and radius of the zone, current score and the score that ends the match. */
+	FVector GetZoneCenter() const { return ZoneCenter; }
+	float GetZoneRadius() const { return HoldZoneRadius; }
+	int32 GetZoneScore() const { return FMath::FloorToInt(ZoneScore); }
+	int32 GetZoneTargetScore() const;
+
+	/** True when this map load has no URL options: the player controller opens the start screen. */
+	bool WantsStartMenu() const { return bStartMenuWanted; }
 
 	/** Current survival wave (0 in kill-target mode). */
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
@@ -282,6 +302,30 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
 	void SetDeveloperMode(bool bNewEnabled);
 
+	// ---- Start weapon and unlocks ----
+
+	/** Number of unlocked weapons: catalog slots 0-2 are free, each later slot unlocks every 20 total kills. */
+	UFUNCTION(BlueprintPure, Category = "PD|Unlock")
+	int32 GetUnlockedWeaponCount() const;
+
+	/** Total kills needed to unlock the weapon in catalog slot WeaponIndex (0 for slots 0-2). */
+	UFUNCTION(BlueprintPure, Category = "PD|Unlock")
+	int32 GetWeaponUnlockKills(int32 WeaponIndex) const;
+
+	/** Chosen start weapon slot (0-based, clamped to the unlocked weapons). */
+	UFUNCTION(BlueprintPure, Category = "PD|Unlock")
+	int32 GetStartWeaponIndex() const { return SelectedStartWeapon; }
+
+	/** Picks the start weapon (clamped and wrapped inside the unlocked weapons), saves it to [PD.Game] StartWeapon and equips it now. */
+	UFUNCTION(BlueprintCallable, Category = "PD|Unlock")
+	void SetStartWeaponIndex(int32 NewIndex);
+
+	/** Equips the chosen start weapon on the player (does nothing in Developer Mode, which keeps the M32). */
+	void ApplyStartWeaponToPlayer();
+
+	/** Resets the saved game settings (mode, difficulty, bots, developer mode, start weapon) to their defaults and saves them. */
+	void ResetGameSettings();
+
 	/** Applies the current Developer Mode to the player character (invulnerable, infinite ammo, infinite equipment charges). When on: heals and equips the M32 Grenade Launcher (infinite ammo fills every magazine and reserve). While driving it applies to the hidden driver character. Safe with no player. */
 	UFUNCTION(BlueprintCallable, Category = "PD|Settings")
 	void ApplyDeveloperModeToPlayer();
@@ -387,6 +431,15 @@ private:
 	/** Shared developer mode setter; bSave writes GameUserSettings.ini (URL options and the self-test pass false). */
 	void ApplyDeveloperModeSetting(bool bNewEnabled, bool bSave);
 
+	/** Hold-the-zone: adds 5 points per second while the player stands in the zone and ends the match at the target score. */
+	void UpdateHoldZone(float DeltaSeconds);
+
+	/** Picks the zone center for the current map (a bot start on the floor, else the player start) and logs it. */
+	void PickZoneCenter();
+
+	/** Starts the looping night background wave on night maps (map name contains "Night"). */
+	void StartNightAmbient();
+
 	/** ?DevTest=1 state machine: enable (checks the M32 Grenade Launcher), take 500 damage, fire slot 0 for 1.6 s, disable, take 10 damage. Logs SELFTEST PASS or FAIL. */
 	void UpdateDevTest(float DeltaSeconds);
 
@@ -455,6 +508,17 @@ private:
 	int32 RequestedBotCount = 4;
 	bool bDeveloperMode = false;
 	EPDGameModeType GameModeType = EPDGameModeType::KillTarget;
+	int32 SelectedStartWeapon = 0;
+
+	// Start menu (no URL options on this map load) and night background sound.
+	bool bStartMenuWanted = false;
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> AmbientAudio;
+
+	// Hold-the-zone objective state.
+	FVector ZoneCenter = FVector::ZeroVector;
+	float ZoneScore = 0.f;
+	bool bWasInZone = false;
 
 	// Match type state.
 	int32 SurvivalWave = 1;

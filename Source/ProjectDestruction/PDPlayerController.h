@@ -78,8 +78,15 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PD|UI")
 	bool IsStatsPageOpen() const { return bStatsPageOpen; }
 
+	/** True while the start screen is open (shown on a map load with no URL options, or with ?Start=1). */
+	UFUNCTION(BlueprintPure, Category = "PD|UI")
+	bool IsStartMenuOpen() const { return bStartMenuOpen; }
+
+	/** Title drawn above the menu rows: the game name on the start screen, "PAUSED" otherwise. */
+	FString GetPauseMenuTitle() const;
+
 	/** Number of pause menu rows. */
-	static constexpr int32 PauseMenuRowCount = 16;
+	static constexpr int32 PauseMenuRowCount = 18;
 
 	/** Test hook for ?MapTest=1: selects the Map row index without saving, logs PDMapTest and restarts through the menu restart path (TravelOptions go to the next map load; empty = none). */
 	void RestartWithMapForTest(int32 Index, const FString& TravelOptions);
@@ -150,6 +157,18 @@ public:
 
 private:
 	void LoadInputOptions();
+
+	/** Opens the start screen (Play / Map / Game Mode / Settings / Quit) and pauses the game. */
+	void OpenStartMenu();
+
+	/** Closes the start screen and lets the match start. */
+	void CloseStartMenu();
+
+	/** Builds the start screen rows in PauseMenuLines. */
+	void RebuildStartMenuLines();
+
+	/** Resets all saved settings (input, video, game, key bindings) to their defaults and saves them. */
+	void ResetAllSettings();
 
 	/** Opens the pause menu: pauses the game and builds the current menu labels. */
 	void OpenPauseMenu();
@@ -249,7 +268,8 @@ private:
 	/** Rebindable keys (8 entries, see KeyBindingCount). */
 	TArray<FPDKeyBinding> KeyBindings;
 
-	/** Pause menu state. */
+	/** Pause menu state. bStartMenuOpen = the same menu is showing the start screen rows. */
+	bool bStartMenuOpen = false;
 	bool bPauseMenuOpen = false;
 	bool bStatsPageOpen = false;
 	bool bControlsPageOpen = false;

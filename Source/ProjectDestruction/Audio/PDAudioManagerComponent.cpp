@@ -118,6 +118,9 @@ void UPDAudioManagerComponent::BeginPlay()
 		AddDefaultCue(CueSettings, EPDAudioCue::WaveStart, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 0.72f, 0.78f, 0.2f);
 		AddDefaultCue(CueSettings, EPDAudioCue::WaveClear, TEXT("/Game/PD/Audio/SC_HeadshotChime.SC_HeadshotChime"), 1.0f, 1.28f, 1.34f, 0.2f);
 		AddDefaultCue(CueSettings, EPDAudioCue::Pickup, TEXT("/Game/PD/Audio/SC_Reload.SC_Reload"), 0.9f, 1.2f, 1.3f, 0.1f);
+		// Bullet impacts: wall / prop hit and body hit (waves made by Tools/pd_audio.py).
+		AddDefaultCue(CueSettings, EPDAudioCue::ImpactWall, TEXT("/Game/PD/Audio/SW_ImpactWall.SW_ImpactWall"), 0.7f, 0.92f, 1.08f, 0.02f);
+		AddDefaultCue(CueSettings, EPDAudioCue::ImpactFlesh, TEXT("/Game/PD/Audio/SW_ImpactFlesh.SW_ImpactFlesh"), 0.75f, 0.92f, 1.06f, 0.02f);
 		UE_LOG(LogPD, Verbose, TEXT("PDAudio: default cue table entries=%d"), CueSettings.Num());
 	}
 }

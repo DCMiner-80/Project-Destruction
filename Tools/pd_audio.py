@@ -3,9 +3,11 @@
 Writes 44.1 kHz, 16-bit mono WAVs to Tools/audio_src/SW_<Name>.wav, one per SoundWave asset
 under /Game/PD/Audio. Gunfire has one layered gunshot wave per weapon sound class:
 GunfirePistol, GunfireMagnum, GunfireSMG, GunfireShotgun, GunfireRifle, GunfireLMG,
-GunfireSniper, GunfireLauncher. The other waves (Footstep, Land, ShellCasing, Reload, Slide,
-Mantle, HeadshotChime, CarEngine, PlaneEngine) are unchanged in name. Run Tools/pd_audio_import.py afterwards to import them
-over the existing waves; the existing SoundCues (SC_*) keep pointing at the same wave paths.
+GunfireSniper, GunfireLauncher. Bullet impacts (ImpactWall, ImpactFlesh) and the night background
+loop (AmbientNight) are direct waves too. The other waves (Footstep, Land, ShellCasing, Reload,
+Slide, Mantle, HeadshotChime, CarEngine, PlaneEngine) are unchanged in name. Run
+Tools/pd_audio_import.py afterwards to import them over the existing waves; the existing
+SoundCues (SC_*) keep pointing at the same wave paths.
 
     python Tools/pd_audio.py
 """
@@ -356,6 +358,40 @@ def plane_engine():
     return sig + air * 0.45
 
 
+def impact_wall():
+    """Bullet on concrete or metal: sharp tick, short gritty noise tail and a small ricochet ping."""
+    n = int(SR * 0.22)
+    t = t_axis(n)
+    rng = np.random.default_rng(151)
+    tick = click(rng, n, 0.0025, 4) * 1.0
+    grit = fft_band(rng.standard_normal(n), 900.0, 5200.0) * np.exp(-t / 0.022) * 0.75
+    ping = np.sin(2.0 * np.pi * sweep(t, 2900.0, 1750.0, 0.045)) * np.exp(-t / 0.055) * 0.28
+    return tick + grit + ping
+
+
+def impact_flesh():
+    """Bullet entering a body: dull low thump with a short wet smack."""
+    n = int(SR * 0.20)
+    t = t_axis(n)
+    rng = np.random.default_rng(157)
+    thump = sweep(t, 165.0, 62.0, 0.022) * np.exp(-t / 0.048) * 1.0
+    smack = lowpass(rng.standard_normal(n), 18) * np.exp(-t / 0.016) * 0.9
+    slap = fft_band(rng.standard_normal(n), 350.0, 1400.0) * np.exp(-t / 0.012) * 0.35
+    return thump + smack + slap
+
+
+def ambient_night():
+    """Loopable city night air: low hum, distant traffic rumble and soft wind (4.0 s seamless loop)."""
+    n = int(SR * 4.0)
+    t = t_axis(n)
+    rng = np.random.default_rng(163)
+    hum = periodic_noise(rng, t, 20, 40.0, 180.0, 0.5) * 0.9
+    traffic = periodic_noise(rng, t, 16, 90.0, 420.0, 0.6) * 0.5
+    traffic *= 0.75 + 0.25 * np.sin(2.0 * np.pi * 0.25 * t)
+    wind = periodic_noise(rng, t, 18, 500.0, 1800.0, 0.8) * 0.22
+    return hum + traffic + wind
+
+
 SOUNDS = {
     'GunfirePistol': make_gunshot('Pistol'),
     'GunfireMagnum': make_gunshot('Magnum'),
@@ -374,6 +410,9 @@ SOUNDS = {
     'HeadshotChime': headshot_chime,
     'CarEngine': car_engine,
     'PlaneEngine': plane_engine,
+    'ImpactWall': impact_wall,
+    'ImpactFlesh': impact_flesh,
+    'AmbientNight': ambient_night,
 }
 
 
@@ -407,7 +446,7 @@ def write_wav(path, sig):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print('%-16s %8s %8s %8s' % ('sound', 'dur_s', 'peak', 'rms_dB'))
-    loop_names = ('CarEngine', 'PlaneEngine')
+    loop_names = ('CarEngine', 'PlaneEngine', 'AmbientNight')
     for name, fn in SOUNDS.items():
         # Loops must not fade to zero at the ends: a fade makes a click at the loop point.
         sig = finish(fn(), fade=name not in loop_names)
