@@ -50,8 +50,9 @@ namespace
 	const TCHAR* const ImpactSmokePath = TEXT("/Game/PD/FX/NS_PD_ImpactSmoke.NS_PD_ImpactSmoke");
 	// The engine burst systems are small (about 25 cm of fire at scale 1): scale them up to the blast and hit sizes.
 	constexpr float MOABParticlesScaleDivisor = 95.f;
-	constexpr float ImpactParticlesBaseScale = 1.1f;
-	constexpr float ImpactSmokeBaseScale = 0.9f;
+	// Hit particles start this far off the surface so the dust depth fade never cuts them at the wall.
+	constexpr float ImpactSpawnOffsetCm = 12.f;
+	constexpr float ImpactDustScale = 0.6f;
 
 	/** One-time cache for a Niagara system, loaded on first use. */
 	struct FParticleSystemCache
@@ -291,30 +292,24 @@ void FPDFX::SpawnImpactParticles(UWorld* World, const FVector& Location, const F
 	}
 	const FVector N = Normal.IsNearlyZero() ? FVector::UpVector : Normal.GetSafeNormal();
 	const float BaseScale = FMath::Clamp(Scale, 0.3f, 3.f);
+	const FRotator Rotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+	const FVector SpawnLocation = Location + N * ImpactSpawnOffsetCm;
 
-	// Spark burst thrown out of the surface along the hit normal, random roll around it.
+	// Spark burst thrown out of the surface along the hit normal.
 	static FParticleSystemCache SparkCache;
 	if (UNiagaraSystem* Spark = LoadParticleSystem(SparkCache, ImpactParticlesPath, TEXT("impact particles")))
 	{
-		const float SparkScale = BaseScale * ImpactParticlesBaseScale * 0.9f;
-		const FRotator SparkRotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
-		const FVector SparkOffset(FMath::FRandRange(-6.f, 6.f), FMath::FRandRange(-6.f, 6.f), FMath::FRandRange(-6.f, 6.f));
-		UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Spark, Location + N * 2.f + SparkOffset, SparkRotation, FVector(SparkScale), true, true, ENCPoolMethod::AutoRelease, true);
-		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, SparkScale, Component ? TEXT("") : TEXT(" (null component)"));
+		UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Spark, SpawnLocation, Rotation, FVector(BaseScale), true, true, ENCPoolMethod::AutoRelease, true);
+		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, BaseScale, Component ? TEXT("") : TEXT(" (null component)"));
 	}
 
-	// Soft dust puffs thrown off the surface with the sparks (the radial template emits few sprites, so two rotated copies).
+	// Soft dust puffs: a smaller burst with the dust material.
 	static FParticleSystemCache DustCache;
 	if (UNiagaraSystem* Dust = LoadParticleSystem(DustCache, ImpactSmokePath, TEXT("impact dust particles")))
 	{
-		for (int32 Index = 0; Index < 2; ++Index)
-		{
-			const float DustScale = BaseScale * ImpactSmokeBaseScale * (0.85f + 0.3f * Index);
-			const FRotator DustRotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
-			const FVector DustOffset(FMath::FRandRange(-10.f, 10.f), FMath::FRandRange(-10.f, 10.f), FMath::FRandRange(-10.f, 10.f));
-			UNiagaraComponent* DustComponent = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, Location + N * 3.f + DustOffset, DustRotation, FVector(DustScale), true, true, ENCPoolMethod::AutoRelease, true);
-			UE_LOG(LogPD, Verbose, TEXT("PDFX: impact dust GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, DustScale, DustComponent ? TEXT("") : TEXT(" (null component)"));
-		}
+		const float DustScale = BaseScale * ImpactDustScale;
+		UNiagaraComponent* DustComponent = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, SpawnLocation, Rotation, FVector(DustScale), true, true, ENCPoolMethod::AutoRelease, true);
+		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact dust GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, DustScale, DustComponent ? TEXT("") : TEXT(" (null component)"));
 	}
 }
 

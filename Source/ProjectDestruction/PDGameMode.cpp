@@ -778,9 +778,9 @@ void APDGameMode::SpawnVehicles()
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (ground=1) at (%.0f,%.0f,%.0f)."), CarLocation.X, CarLocation.Y, CarLocation.Z);
 	}
 	const FVector PlaneLocation = Origin - Right * 440.f + FVector(0.f, 0.f, 120.f);
-	if (APDVehicle* Plane = World->SpawnActor<APDVehicle>(APDVehicle::StaticClass(), FTransform(Face, PlaneLocation), SpawnParams))
+	if (APDVehicle* Flyer = World->SpawnActor<APDVehicle>(APDVehicle::StaticClass(), FTransform(Face, PlaneLocation), SpawnParams))
 	{
-		Plane->InitializeVehicle(true, FLinearColor(0.05f, 0.12f, 0.35f, 1.f));
+		Flyer->InitializeVehicle(true, FLinearColor(0.05f, 0.12f, 0.35f, 1.f));
 		UE_LOG(LogPD, Log, TEXT("PDGameMode: spawned drivable vehicle (fly=1) at (%.0f,%.0f,%.0f)."), PlaneLocation.X, PlaneLocation.Y, PlaneLocation.Z);
 	}
 	const FVector TankLocation = Origin + Right * 860.f + FVector(0.f, 0.f, 110.f);

@@ -9,7 +9,7 @@ and the asset is saved through UPDFXEditorLibrary (C++ editor helper):
 
   NS_PD_MOABBurst   <- /Niagara/DefaultAssets/Templates/Systems/SimpleExplosion   (MOAB blast)
   NS_PD_ImpactBurst <- /Niagara/DefaultAssets/Templates/Systems/SimpleExplosion  (bullet hit sparks)
-  NS_PD_ImpactSmoke <- /Niagara/DefaultAssets/Templates/Systems/RadialBurst       (bullet hit dust / smoke)
+  NS_PD_ImpactSmoke <- /Niagara/DefaultAssets/Templates/Systems/SimpleExplosion  (bullet hit dust)
 
 Writes its report to %TEMP%\\pd_fx_particles_out.txt.
 """
@@ -25,7 +25,7 @@ SYSTEMS = [
     ('NS_PD_MOABBurst', '/Niagara/DefaultAssets/Templates/Systems/SimpleExplosion'),
     ('NS_PD_MOABSmoke', '/Niagara/DefaultAssets/Templates/Systems/RadialBurst'),
     ('NS_PD_ImpactBurst', '/Niagara/DefaultAssets/Templates/Systems/SimpleExplosion'),
-    ('NS_PD_ImpactSmoke', '/Niagara/DefaultAssets/Templates/Systems/RadialBurst'),
+    ('NS_PD_ImpactSmoke', '/Niagara/DefaultAssets/Templates/Systems/SimpleExplosion'),
 ]
 # Sprite material per system and emitter name part: (material asset name, emitter name substring, '' = every emitter).
 MATERIALS = {
@@ -48,7 +48,7 @@ DISABLED_EMITTERS = {
     'NS_PD_MOABBurst': ['UpwardMeshBurst'],
     'NS_PD_MOABSmoke': ['RibbonTrailFollower', 'Ribbon_Trail_Leader'],
     'NS_PD_ImpactBurst': ['UpwardMeshBurst'],
-    'NS_PD_ImpactSmoke': ['RibbonTrailFollower', 'Ribbon_Trail_Leader'],
+    'NS_PD_ImpactSmoke': ['UpwardMeshBurst'],
 }
 
 LINES = []
