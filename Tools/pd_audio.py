@@ -5,7 +5,9 @@ under /Game/PD/Audio. Gunfire has one layered gunshot wave per weapon sound clas
 GunfirePistol, GunfireMagnum, GunfireSMG, GunfireShotgun, GunfireRifle, GunfireLMG,
 GunfireSniper, GunfireLauncher. Bullet impacts (ImpactWall, ImpactFlesh) and the night background
 loops (AmbientNight, AmbientAir) are direct waves too. AmbientAir is the procedural open-air noise loop
-played on every map; AmbientNight adds city night air on the night maps. The other waves (Footstep, Land, ShellCasing, Reload,
+played on every map; AmbientNight adds city night air on the night maps. Dynamic music is synthesized as
+stereo waves: MusicCalm (8.0 s seamless exploration loop), MusicCombat (8.0 s seamless combat loop that
+rises in its second half) and MusicSting (3.8 s one-shot match-end sting). The other waves (Footstep, Land, ShellCasing, Reload,
 Slide, Mantle, HeadshotChime, CarEngine, PlaneEngine) are unchanged in name. Run
 Tools/pd_audio_import.py afterwards to import them over the existing waves; the existing
 SoundCues (SC_*) keep pointing at the same wave paths.
@@ -405,6 +407,233 @@ def ambient_air():
     return wind + rumble + hiss
 
 
+# ------------------------------------------------------------------ music (stereo)
+
+def add_linear(mix, sig, at, gain=1.0, pan=0.0):
+    """Adds a mono (panned) or stereo signal into a stereo buffer at 'at' seconds (no wrap)."""
+    i = int(round(at * SR))
+    if i >= len(mix):
+        return
+    if sig.ndim == 1:
+        ang = (pan + 1.0) * np.pi * 0.25
+        st = np.stack([sig * np.cos(ang), sig * np.sin(ang)], axis=1) * gain
+    else:
+        st = sig * gain
+    m = min(len(st), len(mix) - i)
+    if m > 0:
+        mix[i:i + m] += st[:m]
+
+
+def add_wrapped(mix, sig, at, gain=1.0, pan=0.0):
+    """Adds a mono (panned) or stereo signal into a seamless loop; tails wrap to the start."""
+    if sig.ndim == 1:
+        ang = (pan + 1.0) * np.pi * 0.25
+        st = np.stack([sig * np.cos(ang), sig * np.sin(ang)], axis=1) * gain
+    else:
+        st = sig * gain
+    n = len(mix)
+    i = int(round(at * SR)) % n
+    first = min(len(st), n - i)
+    mix[i:i + first] += st[:first]
+    rest = st[first:]
+    j = 0
+    while len(rest) - j > 0:
+        chunk = min(len(rest) - j, n)
+        mix[:chunk] += rest[j:j + chunk]
+        j += chunk
+
+
+def midi_hz(m):
+    return 440.0 * 2.0 ** ((m - 69) / 12.0)
+
+
+def synth_note(freq, dur, attack=0.01, release=0.05, decay_tau=0.0, harmonics=6, detune_cents=0.0, phase=0.0):
+    """Additive synth note (harmonics 1..k at 1/k amplitude), optional exponential decay."""
+    n = max(1, int(SR * dur))
+    t = t_axis(n)
+    f = freq * 2.0 ** (detune_cents / 1200.0)
+    sig = np.zeros(n)
+    for k in range(1, harmonics + 1):
+        fk = f * k
+        if fk > 9000.0:
+            break
+        sig += np.sin(2.0 * np.pi * fk * t + phase * k) / k
+    env = np.exp(-t / decay_tau) if decay_tau > 0.0 else np.ones(n)
+    a = min(n, int(SR * attack))
+    if a > 1:
+        env[:a] *= np.linspace(0.0, 1.0, a)
+    r = min(n, int(SR * release))
+    if r > 1:
+        env[-r:] *= np.linspace(1.0, 0.0, r)
+    return sig * env
+
+
+def kick_hit(dur=0.28, f0=140.0, f1=45.0, sweep_tau=0.035, decay=0.09, drive=1.6):
+    """Punchy kick: falling sine body with a short click, soft-clipped."""
+    n = int(SR * dur)
+    t = t_axis(n)
+    body = sweep(t, f0, f1, sweep_tau) * np.exp(-t / decay)
+    click_sig = np.exp(-t / 0.004) * 0.25
+    sig = np.tanh((body + click_sig) * drive)
+    sig *= smooth_gate(n, rise=0.001, fall=0.02)
+    return sig
+
+
+def noise_hit(seed, dur, lo, hi, tau, attack=0.001):
+    """Band-limited noise burst with a fast attack and exponential decay."""
+    n = int(SR * dur)
+    t = t_axis(n)
+    rng = np.random.default_rng(seed)
+    sig = fft_band(rng.standard_normal(n), lo, hi) * np.exp(-t / tau)
+    a = max(1, int(SR * attack))
+    sig[:a] *= np.linspace(0.0, 1.0, a)
+    sig *= smooth_gate(n, rise=0.0, fall=0.01)
+    return sig
+
+
+def riser(seed, dur, lo=800.0, hi=6000.0):
+    """Rising band-noise swell used to lead into a new section."""
+    n = int(SR * dur)
+    t = t_axis(n)
+    rng = np.random.default_rng(seed)
+    sig = fft_band(rng.standard_normal(n), lo, hi)
+    env = (t / dur) ** 2.2
+    return sig * env * smooth_gate(n, rise=0.0, fall=0.01)
+
+
+def music_calm():
+    """Calm exploration loop: 8.0 s, 90 BPM, A minor (Am - F - G), soft pads, sub bass, sparse arp."""
+    n = int(SR * 8.0)
+    mix = np.zeros((n, 2))
+    rng = np.random.default_rng(211)
+    beat = 60.0 / 90.0
+    bar = 4.0 * beat
+    chords = [
+        ([45, 57, 60, 64, 69], 33),   # Am: A2 A3 C4 E4 A4, bass A1
+        ([41, 53, 57, 60, 65], 29),   # F:  F2 F3 A3 C4 F4, bass F1
+        ([43, 55, 59, 62, 67], 31),   # G:  G2 G3 B3 D4 G4, bass G1
+    ]
+
+    # Ambient air bed (wide, very quiet).
+    t = t_axis(n)
+    mix[:, 0] += periodic_noise(rng, t, 20, 200.0, 900.0, 0.8) * 0.05
+    mix[:, 1] += periodic_noise(rng, t, 20, 200.0, 900.0, 0.8) * 0.05
+
+    for bar_idx, (tones, bass_m) in enumerate(chords):
+        start = bar_idx * bar
+        # Pad: two detuned layers panned left / right.
+        for m in tones[1:]:
+            f = midi_hz(m)
+            for det, pan in ((6.0, -0.55), (-6.0, 0.55)):
+                sig = synth_note(f, bar + 0.35, attack=0.55, release=0.65, harmonics=5, detune_cents=det, phase=m * 0.7)
+                add_wrapped(mix, sig, start, 0.085, pan)
+        # Sub bass: one soft pulse per beat, octave pop on the last beat.
+        for b in range(4):
+            bm = bass_m + (12 if b == 3 else 0)
+            sig = synth_note(midi_hz(bm), 0.62, attack=0.012, release=0.08, decay_tau=0.30, harmonics=2)
+            add_wrapped(mix, sig, start + b * beat, 0.32, 0.0)
+        # Soft kick on beats 1 and 3.
+        for b in (0, 2):
+            add_wrapped(mix, kick_hit(0.24, 88.0, 44.0, 0.03, 0.10, 1.2), start + b * beat, 0.26, 0.0)
+        # Sparse arpeggio on chord tones (eighth notes, light plucks, alternating pan).
+        arp = [tones[1], tones[2], tones[3], tones[2], tones[4], tones[3], tones[2], tones[1]]
+        for k in range(8):
+            at = start + k * 0.5 * beat
+            sig = synth_note(midi_hz(arp[k] + 12), 0.40, attack=0.004, release=0.06, decay_tau=0.14, harmonics=2)
+            add_wrapped(mix, sig, at, 0.075, -0.35 if k % 2 == 0 else 0.35)
+        # Soft off-beat hats.
+        for k in range(4):
+            sig = noise_hit(220 + bar_idx * 4 + k, 0.06, 6000.0, 12000.0, 0.014)
+            add_wrapped(mix, sig, start + (k + 0.5) * beat, 0.05, 0.3 if k % 2 == 0 else -0.3)
+    return mix
+
+
+def music_combat():
+    """Rising combat loop: 8.0 s, 120 BPM, D minor (Dm - Bb - C - A). Drums, bass ostinato, stabs; a lead motif enters in the second half."""
+    n = int(SR * 8.0)
+    mix = np.zeros((n, 2))
+    beat = 0.5
+    bar = 2.0
+    roots = [38, 34, 36, 33]                          # D2, Bb1, C2, A1
+    chords = [
+        [50, 53, 57, 62],                             # Dm: D3 F3 A3 D4
+        [46, 50, 53, 58],                             # Bb: Bb2 D3 F3 Bb3
+        [48, 52, 55, 60],                             # C:  C3 E3 G3 C4
+        [45, 49, 52, 57],                             # A:  A2 C#3 E3 A3
+    ]
+
+    # Crash at the top of bar 1 and bar 3; risers into bar 3 and into the loop start.
+    for at, gain in ((0.0, 0.13), (4.0, 0.17)):
+        add_wrapped(mix, noise_hit(230 + int(at), 1.2, 3000.0, 10000.0, 0.45), at, gain, 0.0)
+    add_wrapped(mix, riser(233, 1.0), 3.0, 0.10, -0.3)
+    add_wrapped(mix, riser(235, 1.0), 7.0, 0.14, 0.3)
+
+    for bar_idx in range(4):
+        start = bar_idx * bar
+        root = roots[bar_idx]
+        tones = chords[bar_idx]
+        loud = 1.0 if bar_idx < 2 else 1.12
+        # Four-on-the-floor kick.
+        for b in range(4):
+            add_wrapped(mix, kick_hit(0.28, 150.0, 44.0, 0.032, 0.085, 1.8), start + b * beat, 0.50, 0.0)
+        # Snare on beats 2 and 4.
+        for b in (1, 3):
+            snare = noise_hit(240 + bar_idx * 7 + b, 0.20, 180.0, 5500.0, 0.075) * 0.36
+            add_wrapped(mix, snare, start + b * beat, loud, 0.08)
+            body = synth_note(190.0, 0.12, attack=0.001, release=0.02, decay_tau=0.045, harmonics=2) * 0.22
+            add_wrapped(mix, body, start + b * beat, 1.0, 0.0)
+        # Eighth-note hats (accented off-beats).
+        for k in range(8):
+            acc = 0.15 if k % 2 == 1 else 0.085
+            hat = noise_hit(260 + bar_idx * 11 + k, 0.07, 6500.0, 13000.0, 0.013 if k % 2 == 0 else 0.03)
+            add_wrapped(mix, hat, start + k * 0.5 * beat, acc * loud, -0.35 if k % 2 == 0 else 0.35)
+        # Bass ostinato: root, root, octave, root, root, root, octave, fifth.
+        bass_pat = [0, 0, 12, 0, 0, 0, 12, 7]
+        for k, off in enumerate(bass_pat):
+            note = synth_note(midi_hz(root + off), 0.26, attack=0.004, release=0.03, decay_tau=0.10, harmonics=4)
+            add_wrapped(mix, note, start + k * 0.5 * beat, 0.28 * loud, 0.0)
+        # Chord stabs on beats 1 and 3 (detuned layers panned wide).
+        for b in (0, 2):
+            for m in tones:
+                f = midi_hz(m)
+                for det, pan in ((7.0, -0.6), (-7.0, 0.6)):
+                    sig = synth_note(f, 0.9, attack=0.02, release=0.25, decay_tau=0.55, harmonics=4, detune_cents=det, phase=m * 0.5)
+                    add_wrapped(mix, sig, start + b * beat, 0.075 * loud, pan)
+
+    # Lead motif in the second half (beats 8-16): the loop rises as it plays.
+    lead = [74, 77, 76, 74, 72, 74, 69, 72, 76, 81, 79, 76, 77, 76, 74, 72]
+    for k, m in enumerate(lead):
+        at = 4.0 + k * 0.25
+        sig = synth_note(midi_hz(m), 0.28, attack=0.01, release=0.05, decay_tau=0.16, harmonics=5, detune_cents=3.0)
+        add_wrapped(mix, sig, at, 0.13, 0.12 if k % 2 == 0 else -0.12)
+        add_wrapped(mix, sig, at + 0.375, 0.045, -0.35 if k % 2 == 0 else 0.35)
+    return mix
+
+
+def music_sting():
+    """Match-end sting: sub drop, crash and a brassy D minor swell (3.8 s, stereo, one shot)."""
+    n = int(SR * 3.8)
+    mix = np.zeros((n, 2))
+    t = t_axis(n)
+    # Sub drop and low impact.
+    sub = sweep(t, 96.0, 38.0, 0.22) * np.exp(-t / 0.55) * 0.95
+    add_linear(mix, sub, 0.0, 1.0, 0.0)
+    add_linear(mix, noise_hit(271, 0.9, 50.0, 320.0, 0.30), 0.0, 0.55, 0.0)
+    add_linear(mix, noise_hit(273, 2.2, 2400.0, 9000.0, 0.80), 0.0, 0.22, -0.15)
+    add_linear(mix, noise_hit(275, 2.2, 2400.0, 9000.0, 0.80), 0.0, 0.22, 0.15)
+    # Brassy chord: D3 A3 D4 F4 A4, saw-like with warm detune.
+    for m in (50, 57, 62, 65, 69):
+        f = midi_hz(m)
+        for det, pan in ((8.0, -0.55), (-8.0, 0.55)):
+            sig = synth_note(f, 3.2, attack=0.05, release=0.9, decay_tau=1.5, harmonics=7, detune_cents=det, phase=m * 0.3)
+            add_linear(mix, sig, 0.02, 0.085, pan)
+    # High octave swell.
+    for m in (74, 81):
+        sig = synth_note(midi_hz(m), 2.8, attack=0.55, release=0.9, decay_tau=1.2, harmonics=4, detune_cents=4.0)
+        add_linear(mix, sig, 0.15, 0.05, 0.25)
+    return mix
+
+
 SOUNDS = {
     'GunfirePistol': make_gunshot('Pistol'),
     'GunfireMagnum': make_gunshot('Magnum'),
@@ -427,21 +656,33 @@ SOUNDS = {
     'ImpactFlesh': impact_flesh,
     'AmbientNight': ambient_night,
     'AmbientAir': ambient_air,
+    'MusicCalm': music_calm,
+    'MusicCombat': music_combat,
+    'MusicSting': music_sting,
 }
 
 
 def finish(sig, peak=0.9, fade=True):
-    """Remove DC, fade in/out (skipped for seamless loops), normalize to the target peak."""
+    """Remove DC, fade in/out (skipped for seamless loops), normalize to the target peak. Works on mono (n,) or stereo (n, 2)."""
     sig = np.asarray(sig, dtype=np.float64)
-    sig = sig - np.mean(sig)
+    if sig.ndim == 2:
+        sig = sig - np.mean(sig, axis=0, keepdims=True)
+    else:
+        sig = sig - np.mean(sig)
     n = len(sig)
     if fade:
         fi = min(n, int(SR * 0.0015))
         fo = min(n, int(SR * 0.008))
-        if fi > 0:
-            sig[:fi] *= np.linspace(0.0, 1.0, fi)
-        if fo > 0:
-            sig[-fo:] *= np.linspace(1.0, 0.0, fo)
+        if sig.ndim == 2:
+            if fi > 0:
+                sig[:fi] *= np.linspace(0.0, 1.0, fi)[:, None]
+            if fo > 0:
+                sig[-fo:] *= np.linspace(1.0, 0.0, fo)[:, None]
+        else:
+            if fi > 0:
+                sig[:fi] *= np.linspace(0.0, 1.0, fi)
+            if fo > 0:
+                sig[-fo:] *= np.linspace(1.0, 0.0, fo)
     top = float(np.max(np.abs(sig)))
     if top > 0.0:
         sig *= peak / top
@@ -449,9 +690,14 @@ def finish(sig, peak=0.9, fade=True):
 
 
 def write_wav(path, sig):
+    sig = np.asarray(sig, dtype=np.float64)
     data = np.clip(np.round(sig * 32767.0), -32768, 32767).astype('<i2')
+    channels = 1
+    if data.ndim == 2:
+        channels = int(data.shape[1])
+        data = data.reshape(-1)
     with wave.open(path, 'wb') as f:
-        f.setnchannels(1)
+        f.setnchannels(channels)
         f.setsampwidth(2)
         f.setframerate(SR)
         f.writeframes(data.tobytes())
@@ -460,7 +706,7 @@ def write_wav(path, sig):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print('%-16s %8s %8s %8s' % ('sound', 'dur_s', 'peak', 'rms_dB'))
-    loop_names = ('CarEngine', 'PlaneEngine', 'AmbientNight', 'AmbientAir')
+    loop_names = ('CarEngine', 'PlaneEngine', 'AmbientNight', 'AmbientAir', 'MusicCalm', 'MusicCombat')
     for name, fn in SOUNDS.items():
         # Loops must not fade to zero at the ends: a fade makes a click at the loop point.
         sig = finish(fn(), fade=name not in loop_names)

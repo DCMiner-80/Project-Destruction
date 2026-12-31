@@ -30,16 +30,17 @@ enum class EPDMatchPhase : uint8
 	Ended
 };
 
-/** Match type: KillTarget (first to the kill target), Survival (endless bot waves until the player dies) or HoldZone (stand in the marked zone to score). */
+/** Match type: KillTarget (first to the kill target), Survival (endless bot waves until the player dies), HoldZone (stand in the marked zone to score) or Campaign (five missions in one match). */
 UENUM(BlueprintType)
 enum class EPDGameModeType : uint8
 {
 	KillTarget = 0,
 	Survival = 1,
-	HoldZone = 2
+	HoldZone = 2,
+	Campaign = 3
 };
 
-/** Menu label of a game mode: "Kill Target", "Survival" or "Hold Zone". */
+/** Menu label of a game mode: "Kill Target", "Survival", "Hold Zone" or "Campaign". */
 PROJECTDESTRUCTION_API const TCHAR* PDGetGameModeLabel(EPDGameModeType Type);
 
 /** One bot owned by the game mode: spawn transform, archetype and live pawn (for respawn waves). Plain C++ data. */
@@ -50,6 +51,14 @@ struct FPDBotSlot
 	TWeakObjectPtr<APDCharacter> Pawn;
 	FTimerHandle RespawnTimer;
 	bool bCountedDead = false;
+	bool bBoss = false;
+};
+
+/** One kill feed line shown by the HUD (newest last, max 6). Plain C++ data. */
+struct FPDKillFeedEntry
+{
+	FString Text;
+	float MatchTime = 0.f;
 };
 
 /** One floating score popup (for example +250 at a destroyed vehicle). Plain C++ data. */
@@ -156,6 +165,29 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "PD|Match")
 	bool IsHoldZone() const { return GameModeType == EPDGameModeType::HoldZone; }
+
+	/** True in Campaign mode: five missions in one match. */
+	bool IsCampaign() const { return GameModeType == EPDGameModeType::Campaign; }
+
+	// ---- Kill feed and boss HUD data ----
+
+	/** Recent kill feed lines (newest last, max 6). */
+	const TArray<FPDKillFeedEntry>& GetKillFeed() const { return KillFeed; }
+
+	/** Increments on every new kill feed entry, so the HUD knows when to repaint. */
+	int32 GetKillFeedSerial() const { return KillFeedSerial; }
+
+	/** Current Campaign mission (1..5), 0 when not in Campaign. */
+	int32 GetCampaignMission() const { return CampaignMission; }
+
+	/** Current Campaign objective with progress, for example "ELIMINATE 3 BOTS (1/3)". Empty outside Campaign. */
+	FString GetCampaignObjectiveText() const;
+
+	/** True while a Survival boss wave is live. */
+	bool IsBossWave() const { return bBossWave; }
+
+	/** Live boss health 0..1, or -1 when no boss is alive. */
+	float GetBossHealthPercent() const { return BossHealthPercent; }
 
 	/** Hold-the-zone objective: radius of the zone (cm). */
 	static constexpr float HoldZoneRadius = 420.f;
@@ -464,6 +496,18 @@ private:
 	/** Adds a floating score popup at Location (keeps at most 10). */
 	void AddScorePopup(int32 Points, const FVector& Location);
 
+	/** Adds one kill feed line (newest last, keeps at most 6) and bumps the serial. */
+	void AddKillFeed(const FString& Text);
+
+	/** Campaign: starts mission NewMission (1..5), resets the mission progress and spawns the boss on mission 5. */
+	void StartCampaignMission(int32 NewMission);
+
+	/** Campaign: checks the current mission progress, logs the completion and advances after a short delay. */
+	void UpdateCampaign(float DeltaSeconds);
+
+	/** Spawns one boss bot (4x health, bigger body, boss slot), binds it as the active boss and returns it. */
+	APDCharacter* SpawnBossAtTransform(const FTransform& SpawnTransform);
+
 	/** Spawns a health pickup at Location and keeps at most 6 alive (the oldest one is removed). */
 	void SpawnHealthPickup(const FVector& Location);
 
@@ -529,6 +573,26 @@ private:
 	int32 SurvivalWave = 1;
 	bool bSurvivalWavePending = false;
 	FTimerHandle SurvivalWaveTimer;
+
+	// Kill feed (newest last, max 6 entries; the serial bumps on every new entry).
+	TArray<FPDKillFeedEntry> KillFeed;
+	int32 KillFeedSerial = 0;
+	bool bWasPlayerDead = false;
+
+	// Campaign state (five missions in one match).
+	static constexpr int32 CampaignMissionCount = 5;
+	int32 CampaignMission = 0;
+	float CampaignAdvanceTimer = 0.f;
+	bool bCampaignMissionDone = false;
+	int32 CampaignKillsStart = 0;
+	int32 CampaignPropsStart = 0;
+	float CampaignZoneSeconds = 0.f;
+	bool bCampaignBossDefeated = false;
+
+	// Survival boss state.
+	bool bBossWave = false;
+	float BossHealthPercent = -1.f;
+	TWeakObjectPtr<APDCharacter> ActiveBoss;
 
 	// Score and destruction combo (3 s window, multiplier 1..10).
 	int32 PlayerScore = 0;

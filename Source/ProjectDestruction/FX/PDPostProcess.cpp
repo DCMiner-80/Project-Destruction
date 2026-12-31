@@ -10,7 +10,7 @@ namespace
 	// Tag on the runtime volume so a second call on the same world does nothing.
 	const TCHAR* const PDPostProcessTag = TEXT("PDPostProcess");
 
-	// Above the map PostProcessVolume (priority 0) so this grade wins where both set a value.
+	// Priority 10 keeps this runtime volume above any other unbound PostProcessVolume in a map.
 	constexpr float PDPostProcessPriority = 10.f;
 
 	// Filmic tone mapping (ACES-like film curve) for every map.
@@ -44,6 +44,38 @@ namespace
 		// Slight lift so deep shadows keep detail.
 		float Offset = 0.005f;
 	};
+
+	// Lens values shared by day and night maps.
+	constexpr float PDBloomThreshold = -0.10f;
+	constexpr float PDAORadius = 170.f;
+	constexpr float PDMotionBlurMax = 2.5f;
+	constexpr float PDSharpen = 0.55f;
+
+	/** Lens and image effects that differ between day and night maps; shared values are constants above. */
+	struct FPDLens
+	{
+		float ExposureBias;
+		float BloomIntensity;
+		float AOIntensity;
+		float SSRIntensity;
+		float SSRQuality;
+		float SSRMaxRoughness;
+		float LensFlare;
+		float Fringe;
+		float MotionBlurAmount;
+		float Grain;
+		float Vignette;
+	};
+
+	FPDLens MakeDayLens()
+	{
+		return FPDLens{ -0.30f, 0.45f, 0.95f, 70.f, 75.f, 0.6f, 0.10f, 0.25f, 0.22f, 0.10f, 0.36f };
+	}
+
+	FPDLens MakeNightLens()
+	{
+		return FPDLens{ -0.15f, 0.95f, 1.05f, 85.f, 80.f, 0.5f, 0.22f, 0.35f, 0.28f, 0.14f, 0.46f };
+	}
 
 	FPDGrade MakeDayGrade()
 	{
@@ -163,4 +195,40 @@ void FPDPostProcess::ApplyToWorld(UWorld* World)
 	UE_LOG(LogPD, Log, TEXT("PDPostProcess: tone mapping and color grade applied on %s (grade=%s priority=%.0f film=%.2f/%.2f/%.2f clips=%.2f-%.2f gamut=%.2f temp=%.0f contrast=%.2f saturation=%.2f gain=(%.2f,%.2f,%.2f) offset=%.3f)."),
 		*MapName, bNight ? TEXT("night") : TEXT("day"), Volume->Priority, PDFilmSlope, PDFilmToe, PDFilmShoulder, PDFilmBlackClip, PDFilmWhiteClip, PDExpandGamut,
 		Grade.WhiteTemp, Grade.Contrast, Grade.Saturation, Grade.GainR, Grade.GainG, Grade.GainB, Grade.Offset);
+
+	// ---- Lens, exposure, reflections and AO: stronger image quality on both day and night maps ----
+	const FPDLens Lens = bNight ? MakeNightLens() : MakeDayLens();
+	S.bOverride_AutoExposureBias = true;
+	S.AutoExposureBias = Lens.ExposureBias;
+	S.bOverride_BloomIntensity = true;
+	S.BloomIntensity = Lens.BloomIntensity;
+	S.bOverride_BloomThreshold = true;
+	S.BloomThreshold = PDBloomThreshold;
+	S.bOverride_AmbientOcclusionIntensity = true;
+	S.AmbientOcclusionIntensity = Lens.AOIntensity;
+	S.bOverride_AmbientOcclusionRadius = true;
+	S.AmbientOcclusionRadius = PDAORadius;
+	S.bOverride_ScreenSpaceReflectionIntensity = true;
+	S.ScreenSpaceReflectionIntensity = Lens.SSRIntensity;
+	S.bOverride_ScreenSpaceReflectionQuality = true;
+	S.ScreenSpaceReflectionQuality = Lens.SSRQuality;
+	S.bOverride_ScreenSpaceReflectionMaxRoughness = true;
+	S.ScreenSpaceReflectionMaxRoughness = Lens.SSRMaxRoughness;
+	S.bOverride_LensFlareIntensity = true;
+	S.LensFlareIntensity = Lens.LensFlare;
+	S.bOverride_SceneFringeIntensity = true;
+	S.SceneFringeIntensity = Lens.Fringe;
+	S.bOverride_MotionBlurAmount = true;
+	S.MotionBlurAmount = Lens.MotionBlurAmount;
+	S.bOverride_MotionBlurMax = true;
+	S.MotionBlurMax = PDMotionBlurMax;
+	S.bOverride_Sharpen = true;
+	S.Sharpen = PDSharpen;
+	S.bOverride_FilmGrainIntensity = true;
+	S.FilmGrainIntensity = Lens.Grain;
+	S.bOverride_VignetteIntensity = true;
+	S.VignetteIntensity = Lens.Vignette;
+
+	UE_LOG(LogPD, Log, TEXT("PDPostProcess: lens effects applied on %s (exposure=%.2f bloom=%.2f ao=%.2f/%.0f ssr=%.0f/%.0f flare=%.2f motion=%.2f sharpen=%.2f)."),
+		*MapName, Lens.ExposureBias, Lens.BloomIntensity, Lens.AOIntensity, PDAORadius, Lens.SSRIntensity, Lens.SSRQuality, Lens.LensFlare, Lens.MotionBlurAmount, PDSharpen);
 }

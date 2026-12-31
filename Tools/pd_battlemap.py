@@ -920,16 +920,18 @@ def build():
 
     # ---------------- lighting
     try:
-        sun = EAS.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 2000.0), unreal.Rotator(pitch=-34.0, yaw=32.0, roll=0.0))
+        sun = EAS.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 2000.0), unreal.Rotator(pitch=-28.0, yaw=40.0, roll=0.0))
         c = sun.get_component_by_class(unreal.DirectionalLightComponent)
         c.set_mobility(unreal.ComponentMobility.MOVABLE)
-        c.set_editor_property('intensity', 11.5)
+        c.set_editor_property('intensity', 11.0)
         c.set_editor_property('atmosphere_sun_light', True)
-        c.set_editor_property('light_color', unreal.Color(r=255, g=235, b=208, a=255))
+        c.set_editor_property('light_color', unreal.Color(r=255, g=226, b=192, a=255))
         try:
-            c.set_editor_property('dynamic_shadow_distance_movable_light', 9000.0)
+            c.set_editor_property('dynamic_shadow_distance_movable_light', 12000.0)
         except Exception as e:
             log('sun shadow dist err', e)
+        pset(c, 'light_source_angle', 1.1, 'sun')
+        pset(c, 'volumetric_scattering_intensity', 1.5, 'sun')
         sun.set_actor_label('Sun')
         sun.set_folder_path('Lighting')
         COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
@@ -943,7 +945,7 @@ def build():
             c.set_editor_property('real_time_capture', True)
         except Exception as e:
             log('skylight rtc err', e)
-        c.set_editor_property('intensity', 0.95)
+        c.set_editor_property('intensity', 1.0)
         sky.set_actor_label('SkyLight')
         sky.set_folder_path('Lighting')
         COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
@@ -964,50 +966,21 @@ def build():
     try:
         fog = EAS.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0.0, 0.0, 300.0), unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0))
         c = fog.get_component_by_class(unreal.ExponentialHeightFogComponent)
-        c.set_editor_property('fog_density', 0.0042)
-        c.set_editor_property('start_distance', 2600.0)
-        c.set_editor_property('fog_height_falloff', 0.22)
-        pset(c, 'fog_max_opacity', 0.85, 'fog')
+        c.set_editor_property('fog_density', 0.0075)
+        c.set_editor_property('start_distance', 900.0)
+        c.set_editor_property('fog_height_falloff', 0.28)
+        pset(c, 'fog_max_opacity', 0.90, 'fog')
+        pset(c, 'enable_volumetric_fog', True, 'vfog')
+        pset(c, 'volumetric_fog_scattering_distribution', 0.65, 'vfog')
+        pset(c, 'volumetric_fog_albedo', unreal.Color(r=235, g=232, b=225, a=255), 'vfog')
+        pset(c, 'volumetric_fog_extinction_scale', 1.4, 'vfog')
+        pset(c, 'volumetric_fog_distance', 12000.0, 'vfog')
         fog.set_actor_label('HeightFog')
         fog.set_folder_path('Lighting')
         COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
     except Exception as e:
         log('fog ERR', e)
-    try:
-        ppv = EAS.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 0.0), unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0))
-        ppv.set_editor_property('unbound', True)
-        try:
-            s = ppv.get_editor_property('settings')
-            def ps(name, value):
-                try:
-                    s.set_editor_property('override_' + name, True)
-                    s.set_editor_property(name, value)
-                except Exception as e:
-                    log('ppv setting ERR', name, e)
-            # -0.55 EV: slightly darker than neutral so textures keep depth without going to night
-            ps('auto_exposure_bias', -0.55)
-            ps('bloom_intensity', 0.28)
-            ps('ambient_occlusion_intensity', 0.80)
-            ps('ambient_occlusion_radius', 130.0)
-            try:
-                s.set_editor_property('override_color_contrast', True)
-                s.set_editor_property('color_contrast', unreal.Vector4(1.07, 1.07, 1.07, 1.0))
-            except Exception as e:
-                log('ppv contrast ERR', e)
-            ps('color_saturation', unreal.Vector4(0.94, 0.94, 0.94, 1.0))
-            ps('color_gain', unreal.Vector4(1.03, 1.0, 0.955, 1.0))
-            ps('vignette_intensity', 0.35)
-            ps('film_grain_intensity', 0.12)
-            ps('sharpen', 0.45)
-            ppv.set_editor_property('settings', s)
-            log('ppv settings applied')
-        except Exception as e:
-            log('ppv exposure ERR', e)
-        ppv.set_actor_label('PostProcess')
-        ppv.set_folder_path('Lighting')
-        COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
-    except Exception as e:
-        log('ppv ERR', e)
+    # Post-process (tone mapping, grade, lens effects) is spawned at run time by FPDPostProcess::ApplyToWorld.
 
     # ---------------- world settings game mode
     gm_set = None

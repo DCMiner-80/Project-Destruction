@@ -99,6 +99,9 @@ namespace
 	};
 	constexpr int32 PDMapChoiceCount = UE_ARRAY_COUNT(PDMapChoices);
 
+	/** Number of Game Mode row choices (Kill Target, Survival, Hold Zone, Campaign). */
+	constexpr int32 PDGameModeOptionCount = 4;
+
 	/** Wraps a Map row index into 0..PDMapChoiceCount-1. */
 	int32 WrapMapIndex(int32 Index)
 	{
@@ -1095,7 +1098,7 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 		case PDStartGameMode:
 			if (GameMode && Direction != 0)
 			{
-				const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % 3 + 3) % 3;
+				const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % PDGameModeOptionCount + PDGameModeOptionCount) % PDGameModeOptionCount;
 				GameMode->SetGameModeType(static_cast<EPDGameModeType>(Next));
 			}
 			break;
@@ -1161,7 +1164,7 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 	case PDRowGameMode:
 		if (GameMode && Direction != 0)
 		{
-			const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % 3 + 3) % 3;
+			const int32 Next = ((static_cast<int32>(GameMode->GetGameModeType()) + Direction) % PDGameModeOptionCount + PDGameModeOptionCount) % PDGameModeOptionCount;
 			GameMode->SetGameModeType(static_cast<EPDGameModeType>(Next));
 		}
 		break;

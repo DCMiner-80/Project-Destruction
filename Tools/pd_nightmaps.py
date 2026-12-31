@@ -73,6 +73,7 @@ def make_materials():
     mel = unreal.MaterialEditingLibrary
     basic = unreal.load_asset('/Engine/BasicShapes/BasicShapeMaterial')
     surface = unreal.load_asset('/Game/PD/Materials/M_PD_Surface')
+    glass_n = unreal.load_asset('/Game/PD/Textures/T_Glass_N')
     try:
         unreal.EditorAssetLibrary.make_directory('/Game/PD/Materials')
     except Exception as e:
@@ -113,6 +114,11 @@ def make_materials():
                 mel.set_material_instance_scalar_parameter_value(mi, 'Roughness', 0.4)
                 mel.set_material_instance_scalar_parameter_value(mi, 'Metallic', 0.0)
                 mel.set_material_instance_scalar_parameter_value(mi, 'Specular', 0.5)
+                # Emissive panes: smooth glass normal, no cavity gloss variation (the master default is asphalt).
+                if glass_n is not None:
+                    mel.set_material_instance_texture_parameter_value(mi, 'NormalTex', glass_n)
+                mel.set_material_instance_scalar_parameter_value(mi, 'NormalStrength', 0.25)
+                mel.set_material_instance_scalar_parameter_value(mi, 'RoughnessVariation', 0.0)
                 mel.set_material_instance_vector_parameter_value(mi, 'EmissiveColor', unreal.LinearColor(em[0], em[1], em[2], 1.0))
                 mel.set_material_instance_scalar_parameter_value(mi, 'EmissiveStrength', float(strength))
                 try:
@@ -566,14 +572,14 @@ def add_nav(center_y, half_y):
     except Exception as e:
         log('nav ERR', e)
 
-def add_night_lighting(fog_density=0.006, exposure_bias=-0.35, moon_intensity=0.55, city_glow=0.5):
+def add_night_lighting(fog_density=0.008):
     # Moon: weak bluish key light with shadows.
     try:
-        moon = EAS.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 2000.0), unreal.Rotator(pitch=-42.0, yaw=28.0, roll=0.0))
+        moon = EAS.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 2000.0), unreal.Rotator(pitch=-38.0, yaw=28.0, roll=0.0))
         c = moon.get_component_by_class(unreal.DirectionalLightComponent)
         c.set_mobility(unreal.ComponentMobility.MOVABLE)
-        c.set_editor_property('intensity', moon_intensity)
-        c.set_editor_property('light_color', unreal.Color(r=150, g=180, b=255, a=255))
+        c.set_editor_property('intensity', 0.72)
+        c.set_editor_property('light_color', unreal.Color(r=165, g=190, b=255, a=255))
         pset(c, 'atmosphere_sun_light', False, 'moon')
         pset(c, 'dynamic_shadow_distance_movable_light', 9000.0, 'moon')
         moon.set_actor_label('Moon')
@@ -586,7 +592,7 @@ def add_night_lighting(fog_density=0.006, exposure_bias=-0.35, moon_intensity=0.
         glow = EAS.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0.0, 0.0, 2100.0), unreal.Rotator(pitch=-78.0, yaw=5.0, roll=0.0))
         c = glow.get_component_by_class(unreal.DirectionalLightComponent)
         c.set_mobility(unreal.ComponentMobility.MOVABLE)
-        c.set_editor_property('intensity', city_glow)
+        c.set_editor_property('intensity', 0.5)
         c.set_editor_property('light_color', unreal.Color(r=120, g=140, b=210, a=255))
         pset(c, 'atmosphere_sun_light', False, 'glow')
         pset(c, 'cast_shadows', False, 'glow')
@@ -600,41 +606,20 @@ def add_night_lighting(fog_density=0.006, exposure_bias=-0.35, moon_intensity=0.
         fog = EAS.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0.0, 0.0, 300.0), unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0))
         c = fog.get_component_by_class(unreal.ExponentialHeightFogComponent)
         pset(c, 'fog_density', fog_density, 'fog')
-        pset(c, 'start_distance', 1800.0, 'fog')
-        pset(c, 'fog_height_falloff', 0.18, 'fog')
-        pset(c, 'fog_max_opacity', 0.85, 'fog')
+        pset(c, 'start_distance', 700.0, 'fog')
+        pset(c, 'fog_height_falloff', 0.20, 'fog')
+        pset(c, 'fog_max_opacity', 0.88, 'fog')
+        pset(c, 'enable_volumetric_fog', True, 'vfog')
+        pset(c, 'volumetric_fog_scattering_distribution', 0.60, 'vfog')
+        pset(c, 'volumetric_fog_albedo', unreal.Color(r=190, g=200, b=230, a=255), 'vfog')
+        pset(c, 'volumetric_fog_extinction_scale', 2.0, 'vfog')
+        pset(c, 'volumetric_fog_distance', 9000.0, 'vfog')
         fog.set_actor_label('HeightFog')
         fog.set_folder_path('Lighting')
         COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
     except Exception as e:
         log('fog ERR', e)
-    # Unbound post process: night exposure, strong bloom for the neon and lamps.
-    try:
-        ppv = EAS.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0.0, 0.0, 0.0), unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0))
-        ppv.set_editor_property('unbound', True)
-        s = ppv.get_editor_property('settings')
-        def ps(name, value):
-            try:
-                s.set_editor_property('override_' + name, True)
-                s.set_editor_property(name, value)
-            except Exception as e:
-                log('ppv setting ERR', name, e)
-        ps('auto_exposure_bias', exposure_bias)
-        ps('bloom_intensity', 0.65)
-        ps('ambient_occlusion_intensity', 0.85)
-        ps('ambient_occlusion_radius', 140.0)
-        ps('color_contrast', unreal.Vector4(1.06, 1.06, 1.06, 1.0))
-        ps('color_saturation', unreal.Vector4(1.02, 1.02, 1.02, 1.0))
-        ps('color_gain', unreal.Vector4(0.98, 1.0, 1.06, 1.0))
-        ps('vignette_intensity', 0.42)
-        ps('film_grain_intensity', 0.15)
-        ps('sharpen', 0.45)
-        ppv.set_editor_property('settings', s)
-        ppv.set_actor_label('PostProcess')
-        ppv.set_folder_path('Lighting')
-        COUNTS['Lighting'] = COUNTS.get('Lighting', 0) + 1
-    except Exception as e:
-        log('ppv ERR', e)
+    # Post-process (tone mapping, night grade, lens effects) is spawned at run time by FPDPostProcess::ApplyToWorld.
 
 def save_level():
     # World settings game mode.

@@ -67,6 +67,18 @@ public:
 	/** True when the GameMode reports the match has ended; bots must hold fire. */
 	bool IsMatchEnded() const;
 
+	/** True while a low-health bot holds fire and moves to cover. */
+	bool IsRetreating() const { return bRetreating; }
+
+	/** True when the target is hurt or reloading, so bots close in together. */
+	bool IsSquadPushing() const { return bSquadPushing; }
+
+	/** Reserves a strafe point for this bot so other bots do not pick the same spot. */
+	void ClaimStrafePoint(const FVector& Point);
+
+	/** True when another live bot holds a strafe point within MinDistance of Point. */
+	bool IsStrafePointTaken(const FVector& Point, float MinDistance) const;
+
 	/** True for the melee Rusher archetype (index 4): runs at the target and hits it at close range instead of firing. */
 	UFUNCTION(BlueprintPure, Category = "PD|AI")
 	bool IsMelee() const { return ArchetypeIndex == 4; }
@@ -132,13 +144,31 @@ private:
 	bool IssueFleeMove(const FVector& Destination);
 
 	/** Sideways dodge after damage (at most one per 0.6 s, not right after a flee order). */
-	void StartDodge();
+	void StartDodge(const FVector* SourceLocation = nullptr);
+
+	/** Low health: move to cover hidden from the target and hold fire while health regenerates. */
+	void UpdateLowHealthRetreat(APawn* ControlledPawn, float DeltaSeconds);
+
+	/** Squad push: true while the target is hurt or reloading. */
+	void UpdateSquadPush(APawn* ControlledPawn, float DeltaSeconds);
+
+	/** Finds a reachable point near the bot with no line of sight from the threat. */
+	bool FindCoverPoint(APawn* ControlledPawn, const FVector& ThreatLocation, FVector& OutPoint);
 
 	/** Melee Rusher logic: steer at the target and hit it at close range every MeleeInterval seconds. */
 	void UpdateMelee(APawn* ControlledPawn, float DeltaSeconds);
 
 	/** Flank side (+1 or -1) from the bot's unique id. */
 	float FlankSide = 1.f;
+
+	/** Low health retreat state. */
+	bool bRetreating = false;
+	float RetreatPathRetry = 0.f;
+
+	/** Squad push state (target hurt or reloading). */
+	bool bSquadPushing = false;
+	float SquadScanCooldown = 0.f;
+	float LastSquadLogTime = -1000.f;
 
 	/** Melee profile values (scaled by difficulty in RefreshDifficulty). */
 	float MeleeDamage = 12.f;

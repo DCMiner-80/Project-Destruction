@@ -6,6 +6,7 @@
 
 class APDCharacter;
 class UMaterialInstanceDynamic;
+class UMaterialInterface;
 class UPDWeaponComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
@@ -14,12 +15,14 @@ class UStaticMeshComponent;
  * First-person weapon view model.
  *
  * Attached to the first-person camera of APDCharacter. For a locally player-controlled pawn it builds
- * one gun silhouette per weapon slot (17 slots: rifles, SMGs, shotguns, pistols, revolver, LMG, sniper,
- * rocket launcher, grenade launcher) from engine basic shapes with dark dynamic materials, and keeps it
- * posed in camera space:
+ * the equipped gun silhouette (17 layouts: rifles, SMGs, shotguns, pistols, revolver, LMG, sniper,
+ * rocket launcher, grenade launcher) from engine basic shapes with dynamic materials, adds gloved
+ * hands and forearms, and keeps it posed in camera space:
  * - slides to the centre (aim down sights) with the weapon component's ADS alpha,
  * - follows the weapon sway spring, a light walk bob, a reload dip and a short raise after a swap.
- * AI bots and dead pawns show nothing. No collision, no shadows, no asset files.
+ * Only the parts of the equipped weapon exist at a time; they are rebuilt on each weapon swap so the
+ * pawn never holds parts for all 17 guns at once. AI bots and dead pawns show nothing. No collision,
+ * no shadows, no asset files.
  */
 UCLASS(ClassGroup = (ProjectDestruction), meta = (BlueprintSpawnableComponent))
 class PROJECTDESTRUCTION_API UPDWeaponViewModel : public USceneComponent
@@ -40,6 +43,7 @@ protected:
 
 private:
 	void BuildParts();
+	void DestroyParts();
 	void EnsureBaseAssets();
 	UStaticMeshComponent* CreatePart(int32 InWeaponIndex, UStaticMesh* Mesh, const FVector& Location, const FRotator& Rotation, const FVector& Scale, const FLinearColor& Color, float Roughness);
 	UStaticMeshComponent* AddBox(int32 InWeaponIndex, const FVector& Center, const FVector& SizeCm, const FLinearColor& Color, float Roughness, const FRotator& Rotation = FRotator::ZeroRotator);
@@ -47,6 +51,10 @@ private:
 	UStaticMeshComponent* AddTubeZ(int32 InWeaponIndex, const FVector& Center, float DiameterCm, float HeightCm, const FLinearColor& Color, float Roughness);
 	UStaticMeshComponent* AddTubeY(int32 InWeaponIndex, const FVector& Center, float DiameterCm, float WidthCm, const FLinearColor& Color, float Roughness);
 	UStaticMeshComponent* AddBall(int32 InWeaponIndex, const FVector& Center, float DiameterCm, const FLinearColor& Color, float Roughness);
+	/** Gloved right hand wrapped around a pistol grip at GripCenter, with the forearm sleeve running back off screen. */
+	void AddRightHand(int32 InWeaponIndex, const FVector& GripCenter, float GripPitch);
+	/** Gloved left support hand wrapped around a horizontal handguard / forend at SupportCenter. */
+	void AddSupportHand(int32 InWeaponIndex, const FVector& SupportCenter, float HalfWidth, float HalfHeight);
 	void SetShownWeapon(int32 InWeaponIndex, bool bShow);
 	float GetAdsHeight(int32 InWeaponIndex) const;
 
@@ -64,6 +72,9 @@ private:
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> SphereMesh;
+
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> ShapeMaterial;
 
 	/** Weapon layout index for each entry in Parts (parallel array). */
 	TArray<int32> PartWeaponIndex;

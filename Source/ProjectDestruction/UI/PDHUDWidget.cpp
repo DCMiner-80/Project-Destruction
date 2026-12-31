@@ -16,6 +16,7 @@
 #include "Rendering/SlateRenderer.h"
 #include "Styling/CoreStyle.h"
 #include "TimerManager.h"
+#include "UObject/UObjectGlobals.h"
 #include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
@@ -38,6 +39,22 @@ namespace
 
 	/** Seconds the control hint line is shown at the start of a match. */
 	constexpr float ControlHintSeconds = 12.f;
+
+	/** Seconds the onboarding checklist is shown at the start of a match. */
+	constexpr float TutorialSeconds = 20.f;
+
+	/** Seconds a kill feed line stays on screen. */
+	constexpr float KillFeedLifetime = 4.5f;
+
+	/** Maximum kill feed lines drawn at once (newest first). */
+	constexpr int32 KillFeedMaxLines = 4;
+
+	/** Key binding indices for the onboarding key labels (order matches APDPlayerController::KeyBindings). */
+	constexpr int32 TutorialKeyVehicle = 0;
+	constexpr int32 TutorialKeyMOAB = 1;
+	constexpr int32 TutorialKeyFrag = 2;
+	constexpr int32 TutorialKeySticky = 3;
+	constexpr int32 TutorialKeyReload = 7;
 
 	/** Lifetime of a floating score popup (shared with the game mode). */
 	constexpr float ScorePopupSeconds = static_cast<float>(APDGameMode::ScorePopupLifetime);
@@ -67,6 +84,8 @@ namespace
 	const FLinearColor HUDColorDead(0.95f, 0.25f, 0.2f, 0.95f);
 	const FLinearColor HUDColorHeadshot(1.f, 0.85f, 0.2f, 0.95f);
 	const FLinearColor HUDColorDev(1.f, 0.80f, 0.25f, 0.98f);
+	const FLinearColor HUDColorTutorialDone(0.42f, 0.92f, 0.45f, 0.95f);
+	const FLinearColor HUDColorBoss(0.92f, 0.16f, 0.14f, 0.96f);
 }
 
 void UPDHUDWidget::BindToCharacter(APDCharacter* InCharacter)
@@ -166,6 +185,21 @@ void UPDHUDWidget::RefreshTimedHUD()
 		PDController = Cast<APDPlayerController>(GetOwningPlayer());
 	}
 
+	// Onboarding checklist: reset on a new match (match clock goes back) and follow the player state.
+	if (GameMode != nullptr && PDController != nullptr && GameMode->GetMatchPhase() == EPDMatchPhase::Playing)
+	{
+		const float Elapsed = GameMode->GetMatchElapsedSeconds();
+		if (bTutorialStateValid && Elapsed + 0.5f < TutorialLastMatchElapsed)
+		{
+			ResetTutorialState();
+		}
+		TutorialLastMatchElapsed = Elapsed;
+		if (!PDController->IsPauseMenuOpen())
+		{
+			UpdateTutorialState(GameMode, PDController);
+		}
+	}
+
 	// Repaint only when a periodically refreshed value actually changed: about once per second for
 	// the match clock while playing, and zero repaints while paused or after the match ends.
 	const int32 MOABSeconds = GameMode ? FMath::CeilToInt(FMath::Max(0.f, GameMode->GetMOABCooldownRemaining())) : 0;
@@ -177,7 +211,16 @@ void UPDHUDWidget::RefreshTimedHUD()
 	const int32 Score = GameMode ? GameMode->GetPlayerScore() : 0;
 	const int32 ComboCount = GameMode ? GameMode->GetComboCount() : 0;
 	const int32 PopupCount = GameMode ? GameMode->GetScorePopups().Num() : 0;
-	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
+	const int32 KillFeedSerial = GameMode ? GameMode->GetKillFeedSerial() : 0;
+	const int32 CampaignMission = GameMode ? GameMode->GetCampaignMission() : 0;
+	const float BossPercent = (GameMode != nullptr && GameMode->IsBossWave()) ? GameMode->GetBossHealthPercent() : -1.f;
+	const int32 BossPercentStep = BossPercent >= 0.f ? FMath::RoundToInt(BossPercent * 100.f) : -1;
+	const int32 TutorialMask = (bTutorialMove ? 1 : 0) | (bTutorialFire ? 2 : 0) | (bTutorialReload ? 4 : 0)
+		| (bTutorialThrowable ? 8 : 0) | (bTutorialMOAB ? 16 : 0) | (bTutorialVehicle ? 32 : 0);
+	const int32 TutorialVisible = (GameMode != nullptr && GameMode->GetMatchPhase() == EPDMatchPhase::Playing && !bHUDDead
+		&& !(PDController && PDController->IsPauseMenuOpen()) && GameMode->GetMatchElapsedSeconds() < TutorialSeconds
+		&& bTutorialStateValid && !IsTutorialComplete()) ? 1 : 0;
+	const FString Signature = FString::Printf(TEXT("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d"),
 		Kills, ElapsedSeconds, MOABSeconds, PhaseIndex, Target,
 		PDController && PDController->IsPauseMenuOpen() ? 1 : 0,
 		PDController ? PDController->GetPauseMenuItem() : 0,
@@ -192,7 +235,9 @@ void UPDHUDWidget::RefreshTimedHUD()
 		PDController && PDController->IsWaitingForKey() ? 1 : 0,
 		PDController && PDController->IsStartMenuOpen() ? 1 : 0,
 		GameMode ? static_cast<int32>(GameMode->GetGameModeType()) : 0,
-		GameMode ? GameMode->GetZoneScore() : 0);
+		GameMode ? GameMode->GetZoneScore() : 0,
+		KillFeedSerial, CampaignMission, BossPercentStep, TutorialMask, TutorialVisible,
+		GameMode ? GameMode->GetCampaignObjectiveText().Len() : 0);
 
 	// Low-health warning: a short 2D beep from the bound character's audio manager (retrigger guard keeps it to once a second).
 	if (World != nullptr && BoundCharacter.IsValid() && !bHUDDead && HUDMaxHealth > 0.f && HUDHealth > 0.f
@@ -324,6 +369,84 @@ void UPDHUDWidget::AdvanceGrain()
 	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
+// ------------------------------------------------------------------ Onboarding checklist
+
+void UPDHUDWidget::ResetTutorialState()
+{
+	bTutorialMove = false;
+	bTutorialFire = false;
+	bTutorialReload = false;
+	bTutorialThrowable = false;
+	bTutorialMOAB = false;
+	bTutorialVehicle = false;
+	bTutorialStateValid = true;
+	TutorialLastMatchElapsed = 0.f;
+	TutorialLastAmmo = -1;
+	TutorialLastWeaponId = NAME_None;
+	if (const UPDWeaponComponent* Weapon = BoundWeapon.Get())
+	{
+		TutorialLastAmmo = Weapon->GetCurrentAmmo();
+		TutorialLastWeaponId = Weapon->GetCurrentWeaponId();
+	}
+}
+
+bool UPDHUDWidget::IsTutorialComplete() const
+{
+	return bTutorialMove && bTutorialFire && bTutorialReload && bTutorialThrowable && bTutorialMOAB && bTutorialVehicle;
+}
+
+void UPDHUDWidget::UpdateTutorialState(const APDGameMode* GameMode, const APDPlayerController* PDController)
+{
+	if (!bTutorialStateValid)
+	{
+		ResetTutorialState();
+	}
+	if (GameMode != nullptr && GameMode->GetMOABCooldownRemaining() > 0.05f)
+	{
+		bTutorialMOAB = true;
+	}
+	if (PDController != nullptr && Cast<APDVehicle>(PDController->GetPawn()) != nullptr)
+	{
+		bTutorialVehicle = true;
+	}
+	if (const APDCharacter* Character = BoundCharacter.Get())
+	{
+		if (Character->GetVelocity().Size2D() > 150.f)
+		{
+			bTutorialMove = true;
+		}
+	}
+	if (const UPDWeaponComponent* Weapon = BoundWeapon.Get())
+	{
+		const FName WeaponId = Weapon->GetCurrentWeaponId();
+		const int32 Ammo = Weapon->GetCurrentAmmo();
+		if (WeaponId != TutorialLastWeaponId)
+		{
+			TutorialLastWeaponId = WeaponId;
+			TutorialLastAmmo = Ammo;
+		}
+		else
+		{
+			if (TutorialLastAmmo >= 0 && Ammo < TutorialLastAmmo)
+			{
+				bTutorialFire = true;
+			}
+			TutorialLastAmmo = Ammo;
+		}
+	}
+	if (bHUDReloading)
+	{
+		bTutorialReload = true;
+	}
+	if (const UPDEquipmentComponent* Equipment = BoundEquipment.Get())
+	{
+		if (Equipment->IsEquipmentActive())
+		{
+			bTutorialThrowable = true;
+		}
+	}
+}
+
 // ------------------------------------------------------------------ Native HUD drawing
 
 int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
@@ -405,6 +528,63 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 	const FSlateFontInfo SmallFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(16.f * UIScale));
 	const FSlateFontInfo BigFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(34.f * UIScale));
 	const float MarginX = 36.f * UIScale;
+
+	// ---- Start screen: clean title screen drawn alone, with no gameplay HUD behind it ----
+	if (PDController != nullptr && PDController->IsStartMenuOpen())
+	{
+		// Dark backing over the map, with top and bottom gradient bands.
+		DrawBox(0.f, 0.f, LocalSize.X, LocalSize.Y, FLinearColor(0.f, 0.f, 0.f, 0.80f));
+		for (int32 Band = 0; Band < 6; ++Band)
+		{
+			const float BandAlpha = 0.10f * static_cast<float>(6 - Band);
+			const float BandH = LocalSize.Y * 0.05f;
+			DrawBox(0.f, Band * BandH, LocalSize.X, BandH + 1.f, FLinearColor(0.f, 0.f, 0.f, BandAlpha));
+			DrawBox(0.f, LocalSize.Y - (Band + 1) * BandH, LocalSize.X, BandH + 1.f, FLinearColor(0.f, 0.f, 0.f, BandAlpha));
+		}
+
+		// Title block: large game title, gold divider lines, tagline and version line.
+		const FSlateFontInfo StartTitleFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(58.f * UIScale));
+		const FSlateFontInfo TaglineFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(19.f * UIScale));
+		const FSlateFontInfo VersionFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(14.f * UIScale));
+		const FString StartTitle(TEXT("PROJECT DESTRUCTION"));
+		const FVector2f StartTitleSize = MeasureText(StartTitle, StartTitleFont);
+		const float StartTitleY = LocalSize.Y * 0.17f - StartTitleSize.Y - 36.f * UIScale;
+		DrawTextShadowed(StartTitle, Center.X - StartTitleSize.X * 0.5f, StartTitleY, StartTitleFont, HUDColorWhite);
+		const float DividerY = StartTitleY + StartTitleSize.Y + 8.f * UIScale;
+		const float DividerHalf = StartTitleSize.X * 0.32f;
+		DrawBox(Center.X - DividerHalf, DividerY, DividerHalf - 18.f * UIScale, FMath::Max(2.f * UIScale, 1.f), HUDColorReload);
+		DrawBox(Center.X + 18.f * UIScale, DividerY, DividerHalf - 18.f * UIScale, FMath::Max(2.f * UIScale, 1.f), HUDColorReload);
+		const FString Tagline(TEXT("DESTROY EVERYTHING. SURVIVE THE STREETS."));
+		const FVector2f TaglineSize = MeasureText(Tagline, TaglineFont);
+		DrawTextShadowed(Tagline, Center.X - TaglineSize.X * 0.5f, DividerY + 10.f * UIScale, TaglineFont, HUDColorReload);
+		const FString VersionText(TEXT("VERSION 0.2    UNREAL ENGINE 5.5"));
+		const FVector2f VersionSize = MeasureText(VersionText, VersionFont);
+		DrawTextShadowed(VersionText, Center.X - VersionSize.X * 0.5f, LocalSize.Y - 92.f * UIScale, VersionFont, HUDColorDim);
+
+		// Start rows: the row rects come from the controller so mouse clicks hit the same rows.
+		const FSlateFontInfo RowFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(22.f * UIScale));
+		const FLinearColor RowSelected(1.f, 0.84f, 0.25f, 0.98f);
+		const TArray<FString>& Rows = PDController->GetPauseMenuLines();
+		const int32 SelectedRow = PDController->GetPauseMenuItem();
+		for (int32 Row = 0; Row < Rows.Num(); ++Row)
+		{
+			FVector2D RowMin;
+			FVector2D RowMax;
+			PDController->GetPauseMenuRowRect(FVector2D(LocalSize), Row, RowMin, RowMax);
+			const bool bSelected = Row == SelectedRow;
+			const FString RowText = bSelected ? FString::Printf(TEXT(">  %s  <"), *Rows[Row]) : Rows[Row];
+			const FVector2f RowSize = MeasureText(RowText, RowFont);
+			if (bSelected)
+			{
+				DrawBox(static_cast<float>(RowMin.X), static_cast<float>(RowMin.Y), static_cast<float>(RowMax.X - RowMin.X), static_cast<float>(RowMax.Y - RowMin.Y), FLinearColor(1.f, 0.84f, 0.25f, 0.10f));
+			}
+			DrawTextShadowed(RowText, Center.X - RowSize.X * 0.5f, static_cast<float>(RowMin.Y), RowFont, bSelected ? RowSelected : HUDColorWhite);
+		}
+		const FString HintText(TEXT("Click a row (left/right half changes a value) or use Up/Down, Left/Right, Enter"));
+		const FVector2f HintSize = MeasureText(HintText, SmallFont);
+		DrawTextShadowed(HintText, Center.X - HintSize.X * 0.5f, LocalSize.Y - 60.f * UIScale, SmallFont, HUDColorDim);
+		return ContentLayer + 9;
+	}
 
 	// ---- Crosshair (hidden while dead) ----
 	if (!bHUDDead)
@@ -573,6 +753,7 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 	const int32 PlayerScore = GameMode ? GameMode->GetPlayerScore() : 0;
 	const bool bSurvivalMode = GameMode != nullptr && GameMode->IsSurvival();
 	const bool bHoldZoneMode = GameMode != nullptr && GameMode->IsHoldZone();
+	const bool bCampaignMode = GameMode != nullptr && GameMode->IsCampaign();
 	const int32 SurvivalWave = GameMode ? GameMode->GetSurvivalWave() : 0;
 
 	// ---- Weapon name and slot (above the ammo counter) ----
@@ -592,6 +773,10 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		else if (bHoldZoneMode)
 		{
 			KillsText = FString::Printf(TEXT("ZONE  %d / %d    SCORE  %d    TIME  %d:%02d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore(), PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
+		}
+		else if (bCampaignMode)
+		{
+			KillsText = FString::Printf(TEXT("MISSION  %d / 5    SCORE  %d    TIME  %d:%02d"), FMath::Clamp(GameMode->GetCampaignMission(), 0, 5), PlayerScore, MatchSeconds / 60, MatchSeconds % 60);
 		}
 		else if (KillTarget > 0)
 		{
@@ -649,19 +834,56 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		DrawTextShadowed(EquipText, BarX, BarY - 52.f * UIScale, SmallFont, MOABColor);
 	}
 
-	// ---- Hold the zone objective: top-centre readout and a diamond marker on the zone ----
-	if (GameMode != nullptr && PDController != nullptr && bHoldZoneMode && MatchPhase == EPDMatchPhase::Playing)
+	// ---- Kill feed (top-right, newest first, fades out) ----
+	if (GameMode != nullptr && MatchPhase == EPDMatchPhase::Playing && (PDController == nullptr || !PDController->IsPauseMenuOpen()))
+	{
+		const TArray<FPDKillFeedEntry>& KillFeed = GameMode->GetKillFeed();
+		const float FeedRightX = LocalSize.X - MarginX;
+		float FeedY = 30.f * UIScale;
+		int32 FeedDrawn = 0;
+		for (int32 Index = KillFeed.Num() - 1; Index >= 0 && FeedDrawn < KillFeedMaxLines; --Index)
+		{
+			const FPDKillFeedEntry& Entry = KillFeed[Index];
+			const float Age = MatchElapsed - Entry.MatchTime;
+			if (Age < 0.f || Age > KillFeedLifetime || Entry.Text.IsEmpty())
+			{
+				continue;
+			}
+			const float FeedAlpha = FMath::Clamp((KillFeedLifetime - Age) / 0.8f, 0.f, 1.f);
+			const FVector2f FeedSize = MeasureText(Entry.Text, SmallFont);
+			DrawBox(FeedRightX - FeedSize.X - 8.f * UIScale, FeedY - 3.f * UIScale, FeedSize.X + 16.f * UIScale, FeedSize.Y + 6.f * UIScale, FLinearColor(0.f, 0.f, 0.f, 0.40f * FeedAlpha));
+			FLinearColor FeedColor = HUDColorWhite;
+			FeedColor.A *= FeedAlpha;
+			DrawTextShadowed(Entry.Text, FeedRightX - FeedSize.X, FeedY, SmallFont, FeedColor);
+			FeedY += FeedSize.Y + 6.f * UIScale;
+			++FeedDrawn;
+		}
+	}
+
+	// ---- Hold the zone objective (Hold Zone, or Campaign mission 3): top-centre readout and a diamond marker on the zone ----
+	const bool bCampaignZoneMission = bCampaignMode && GameMode != nullptr && GameMode->GetCampaignMission() == 3;
+	if (GameMode != nullptr && PDController != nullptr && (bHoldZoneMode || bCampaignZoneMission) && MatchPhase == EPDMatchPhase::Playing)
 	{
 		const FVector ZoneCenter = GameMode->GetZoneCenter();
 		const float ZoneRadius = GameMode->GetZoneRadius();
 		const APawn* PlayerPawn = PDController->GetPawn();
 		const float ZoneDistance = PlayerPawn ? FVector::Dist2D(PlayerPawn->GetActorLocation(), ZoneCenter) : 0.f;
 		const bool bInZone = PlayerPawn != nullptr && ZoneDistance <= ZoneRadius;
-		const FString ZoneText = bInZone
-			? FString::Printf(TEXT("HOLD THE ZONE  -  IN ZONE  -  %d / %d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore())
-			: FString::Printf(TEXT("HOLD THE ZONE  -  %dm  -  %d / %d"), FMath::RoundToInt(FMath::Max(0.f, ZoneDistance - ZoneRadius) / 100.f), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore());
+		const int32 ZoneMeters = FMath::RoundToInt(FMath::Max(0.f, ZoneDistance - ZoneRadius) / 100.f);
+		FString ZoneText;
+		if (bCampaignZoneMission)
+		{
+			ZoneText = bInZone ? FString(TEXT("HOLD THE ZONE  -  IN ZONE")) : FString::Printf(TEXT("HOLD THE ZONE  -  %dm"), ZoneMeters);
+		}
+		else
+		{
+			ZoneText = bInZone
+				? FString::Printf(TEXT("HOLD THE ZONE  -  IN ZONE  -  %d / %d"), GameMode->GetZoneScore(), GameMode->GetZoneTargetScore())
+				: FString::Printf(TEXT("HOLD THE ZONE  -  %dm  -  %d / %d"), ZoneMeters, GameMode->GetZoneScore(), GameMode->GetZoneTargetScore());
+		}
 		const FVector2f ZoneTextSize = MeasureText(ZoneText, SmallFont);
-		const float ZoneTextY = 30.f * UIScale + (bDevMode ? 34.f * UIScale : 0.f);
+		// In Campaign the mission banner sits at the top-centre, so the zone readout goes one line lower.
+		const float ZoneTextY = 30.f * UIScale + (bDevMode ? 34.f * UIScale : 0.f) + (bCampaignZoneMission ? 34.f * UIScale : 0.f);
 		DrawBox(Center.X - ZoneTextSize.X * 0.5f - 10.f * UIScale, ZoneTextY - 4.f * UIScale, ZoneTextSize.X + 20.f * UIScale, ZoneTextSize.Y + 8.f * UIScale, HUDColorBacking);
 		DrawTextShadowed(ZoneText, Center.X - ZoneTextSize.X * 0.5f, ZoneTextY, SmallFont, bInZone ? HUDColorHeadshot : HUDColorWhite);
 
@@ -683,6 +905,91 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 			DiamondPoints.Add(FVector2f(ZonePoint.X, ZonePoint.Y - Diamond));
 			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2, AllottedGeometry.ToPaintGeometry(), DiamondPoints, ESlateDrawEffect::None, HUDColorShadow, true, FMath::Max(4.f * UIScale, 2.5f));
 			FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 3, AllottedGeometry.ToPaintGeometry(), DiamondPoints, ESlateDrawEffect::None, bInZone ? HUDColorHeadshot : HUDColorReload, true, FMath::Max(2.f * UIScale, 1.5f));
+		}
+	}
+
+	// ---- Campaign mission banner and boss health bar (top-centre) ----
+	{
+		const float TopBannerY = 30.f * UIScale + (bDevMode ? 34.f * UIScale : 0.f);
+		if (bCampaignMode && MatchPhase == EPDMatchPhase::Playing)
+		{
+			const FString MissionText = FString::Printf(TEXT("MISSION %d/5: %s"), FMath::Max(1, GameMode->GetCampaignMission()), *GameMode->GetCampaignObjectiveText());
+			const FVector2f MissionSize = MeasureText(MissionText, SmallFont);
+			DrawBox(Center.X - MissionSize.X * 0.5f - 10.f * UIScale, TopBannerY - 4.f * UIScale, MissionSize.X + 20.f * UIScale, MissionSize.Y + 8.f * UIScale, HUDColorBacking);
+			DrawTextShadowed(MissionText, Center.X - MissionSize.X * 0.5f, TopBannerY, SmallFont, HUDColorHeadshot);
+		}
+		if (GameMode != nullptr && GameMode->IsBossWave() && MatchPhase == EPDMatchPhase::Playing)
+		{
+			const float BossPercent = GameMode->GetBossHealthPercent();
+			if (BossPercent >= 0.f)
+			{
+				const float BossBarW = 560.f * UIScale;
+				const float BossBarH = 16.f * UIScale;
+				const float BossBarX = Center.X - BossBarW * 0.5f;
+				// Leave room under the Campaign mission banner when both show (mission 5 boss).
+				const float BossBarY = TopBannerY + (bCampaignMode ? 60.f : 40.f) * UIScale;
+				const FString BossLabel(TEXT("BOSS"));
+				const FVector2f BossLabelSize = MeasureText(BossLabel, SmallFont);
+				DrawTextShadowed(BossLabel, Center.X - BossLabelSize.X * 0.5f, BossBarY - BossLabelSize.Y - 4.f * UIScale, SmallFont, HUDColorBoss);
+				DrawBox(BossBarX - 3.f * UIScale, BossBarY - 3.f * UIScale, BossBarW + 6.f * UIScale, BossBarH + 6.f * UIScale, HUDColorBacking);
+				DrawBox(BossBarX, BossBarY, BossBarW, BossBarH, HUDColorBarBack);
+				const float BossFill = FMath::Clamp(BossPercent, 0.f, 1.f);
+				if (BossFill > 0.f)
+				{
+					DrawBox(BossBarX, BossBarY, BossBarW * BossFill, BossBarH, HUDColorBoss);
+				}
+			}
+		}
+	}
+
+	// ---- Onboarding checklist (first seconds of a live match) ----
+	if (PDController != nullptr && GameMode != nullptr && MatchPhase == EPDMatchPhase::Playing && !bHUDDead
+		&& !PDController->IsPauseMenuOpen() && MatchElapsed < TutorialSeconds && bTutorialStateValid && !IsTutorialComplete())
+	{
+		auto KeyLabel = [PDController](int32 BindingIndex, const TCHAR* Fallback)
+		{
+			const FKey Key = PDController->GetBoundKey(BindingIndex);
+			return Key.IsValid() ? Key.GetDisplayName().ToString() : FString(Fallback);
+		};
+		const FString ReloadKey = KeyLabel(TutorialKeyReload, TEXT("R"));
+		const FString FragKey = KeyLabel(TutorialKeyFrag, TEXT("G"));
+		const FString StickyKey = KeyLabel(TutorialKeySticky, TEXT("Q"));
+		const FString MOABKey = KeyLabel(TutorialKeyMOAB, TEXT("B"));
+		const FString VehicleKey = KeyLabel(TutorialKeyVehicle, TEXT("F"));
+
+		struct FTutorialLine
+		{
+			FString Text;
+			bool bDone = false;
+		};
+		TArray<FTutorialLine> Lines;
+		Lines.Add(FTutorialLine{ FString(TEXT("MOVE (W A S D)")), bTutorialMove });
+		Lines.Add(FTutorialLine{ FString(TEXT("FIRE (LMB)")), bTutorialFire });
+		Lines.Add(FTutorialLine{ FString::Printf(TEXT("RELOAD (%s)"), *ReloadKey), bTutorialReload });
+		Lines.Add(FTutorialLine{ FString::Printf(TEXT("THROW FRAG (%s) OR MINE (%s)"), *FragKey, *StickyKey), bTutorialThrowable });
+		Lines.Add(FTutorialLine{ FString::Printf(TEXT("CALL MOAB (%s)"), *MOABKey), bTutorialMOAB });
+		Lines.Add(FTutorialLine{ FString::Printf(TEXT("ENTER A VEHICLE (%s)"), *VehicleKey), bTutorialVehicle });
+
+		const float PanelX = MarginX;
+		const float PanelY = 30.f * UIScale + (bDevMode ? 44.f * UIScale : 0.f);
+		float PanelW = 0.f;
+		for (const FTutorialLine& Line : Lines)
+		{
+			PanelW = FMath::Max(PanelW, MeasureText(Line.Text, SmallFont).X);
+		}
+		PanelW += 68.f * UIScale;
+		const float PanelH = 36.f * UIScale + Lines.Num() * 24.f * UIScale;
+		DrawBox(PanelX - 10.f * UIScale, PanelY - 6.f * UIScale, PanelW + 20.f * UIScale, PanelH, HUDColorBacking);
+		DrawTextShadowed(TEXT("TRAINING"), PanelX, PanelY + 2.f * UIScale, SmallFont, HUDColorReload);
+		const float TutorialFade = FMath::Clamp((TutorialSeconds - MatchElapsed) / 3.f, 0.35f, 1.f);
+		float LineY = PanelY + 30.f * UIScale;
+		for (const FTutorialLine& Line : Lines)
+		{
+			FLinearColor LineColor = Line.bDone ? HUDColorTutorialDone : FLinearColor(0.92f, 0.92f, 0.92f, 0.95f);
+			LineColor.A *= TutorialFade;
+			DrawTextShadowed(Line.bDone ? TEXT("[x]") : TEXT("[ ]"), PanelX, LineY, SmallFont, LineColor);
+			DrawTextShadowed(Line.Text, PanelX + 38.f * UIScale, LineY, SmallFont, LineColor);
+			LineY += 24.f * UIScale;
 		}
 	}
 
@@ -771,11 +1078,16 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		};
 
 		float EndY = LocalSize.Y * 0.22f;
-		DrawEndCentered(bSurvivalMode ? TEXT("SURVIVAL OVER") : (bHoldZoneMode ? TEXT("ZONE HELD") : TEXT("MATCH COMPLETE")), EndY, EndTitleFont, EndGold);
+		const TCHAR* EndTitleText = bCampaignMode ? TEXT("CAMPAIGN COMPLETE") : (bSurvivalMode ? TEXT("SURVIVAL OVER") : (bHoldZoneMode ? TEXT("ZONE HELD") : TEXT("MATCH COMPLETE")));
+		DrawEndCentered(EndTitleText, EndY, EndTitleFont, EndGold);
 		EndY += MeasureText(TEXT("MATCH COMPLETE"), EndTitleFont).Y + 24.f * UIScale;
 
 		const int32 LastTime = FMath::Max(0, FMath::FloorToInt(GameMode->GetLastMatchTimeSeconds()));
-		if (bSurvivalMode)
+		if (bCampaignMode)
+		{
+			DrawEndCentered(FString::Printf(TEXT("Missions  %d / 5    Kills  %d"), FMath::Clamp(GameMode->GetCampaignMission(), 0, 5), PlayerKills), EndY, EndRowFont, HUDColorWhite);
+		}
+		else if (bSurvivalMode)
 		{
 			DrawEndCentered(FString::Printf(TEXT("Wave  %d    Kills  %d"), SurvivalWave, PlayerKills), EndY, EndRowFont, HUDColorWhite);
 		}
@@ -979,6 +1291,7 @@ void UPDHUDWidget::PushInitialState()
 	bHUDDead = false;
 	DamageArcs.Reset();
 	bHasRefreshSignature = false;
+	ResetTutorialState();
 
 	if (const UPDWeaponComponent* Weapon = BoundWeapon.Get())
 	{
@@ -1038,6 +1351,10 @@ void UPDHUDWidget::HandleSpreadChanged(float SpreadDegrees)
 void UPDHUDWidget::HandleReloadStateChanged(bool bIsReloading)
 {
 	bHUDReloading = bIsReloading;
+	if (bIsReloading)
+	{
+		bTutorialReload = true;
+	}
 	InvalidateLayoutAndVolatility();
 	UE_LOG(LogPD, Verbose, TEXT("PDHUDWidget reloading %d"), bHUDReloading ? 1 : 0);
 	UpdateReloadState(bIsReloading);
@@ -1163,6 +1480,10 @@ void UPDHUDWidget::HandleDeath(AActor* /*Killer*/)
 
 void UPDHUDWidget::HandleEquipmentChanged(EPDEquipmentType Type, EPDEquipmentState State, int32 ChargesLeft)
 {
+	if (State == EPDEquipmentState::Active)
+	{
+		bTutorialThrowable = true;
+	}
 	if (Type == EPDEquipmentType::Tactical)
 	{
 		HUDTacticalCharges = ChargesLeft;

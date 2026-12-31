@@ -238,28 +238,75 @@ def tex_lampglow():
     return np.dstack([v * 1.0, v * 0.88, v * 0.62])
 
 
+# ------------------------------------------------------------------ normal maps (from luminance)
+
+# name: (strength, height sign).  Sign -1: dark pixels are high (for brick the bright mortar is recessed).
+NORMAL_DEFS = {
+    'T_Asphalt': (12.0, 1.0),
+    'T_Sidewalk': (10.0, 1.0),
+    'T_Concrete': (6.0, 1.0),
+    'T_ConcreteDark': (6.0, 1.0),
+    'T_BrickRed': (8.0, -1.0),
+    'T_BrickBrown': (8.0, -1.0),
+    'T_Plaster': (5.0, 1.0),
+    'T_PlasterGrey': (5.0, 1.0),
+    'T_MetalBrushed': (6.0, 1.0),
+    'T_Corrugated': (8.0, 1.0),
+    'T_Wood': (8.0, 1.0),
+    'T_WoodDark': (8.0, 1.0),
+    'T_Rubber': (8.0, 1.0),
+    'T_Grass': (14.0, 1.0),
+    'T_Sand': (10.0, 1.0),
+    'T_Paint': (6.0, 1.0),
+    'T_Water': (12.0, 1.0),
+    'T_Glass': (2.0, 1.0),
+    'T_LampGlow': (1.0, 1.0),
+    'T_Rust': (10.0, 1.0),
+}
+
+
+def write_normal(name, rgb, strength, sign):
+    """Tangent-space normal map from luminance height (periodic Sobel, so it tiles)."""
+    lum = rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+    h = lum * sign
+    # Small blur removes single-pixel noise before the gradient.
+    h = (h + np.roll(h, 1, 0) + np.roll(h, -1, 0) + np.roll(h, 1, 1) + np.roll(h, -1, 1)) / 5.0
+    gx = (np.roll(h, -1, 1) - np.roll(h, 1, 1)) * 0.5 * strength
+    gy = (np.roll(h, -1, 0) - np.roll(h, 1, 0)) * 0.5 * strength
+    nx, ny, nz = -gx, -gy, np.ones_like(h)
+    inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+    save(name + '_N', np.dstack([nx * inv, ny * inv, nz * inv]) * 0.5 + 0.5)
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    save('T_Asphalt', tex_asphalt())
-    save('T_Sidewalk', tex_sidewalk())
-    save('T_Concrete', tex_concrete(301, 0.60, 1.0))
-    save('T_ConcreteDark', tex_concrete(321, 0.34, 0.5))
-    save('T_BrickRed', tex_brick(401, (0.63, 0.28, 0.21), (0.46, 0.22, 0.17), (0.72, 0.70, 0.65)))
-    save('T_BrickBrown', tex_brick(431, (0.53, 0.35, 0.25), (0.40, 0.27, 0.20), (0.68, 0.65, 0.58)))
-    save('T_Plaster', tex_plaster(501, (0.78, 0.70, 0.56)))
-    save('T_PlasterGrey', tex_plaster(531, (0.64, 0.64, 0.62), 0.9))
-    save('T_MetalBrushed', tex_metal_brushed())
-    save('T_Corrugated', tex_corrugated())
-    save('T_Wood', tex_wood(700, (0.62, 0.47, 0.31), (0.42, 0.30, 0.18)))
-    save('T_WoodDark', tex_wood(730, (0.42, 0.30, 0.19), (0.26, 0.17, 0.10), 0.95))
-    save('T_Rubber', tex_rubber())
-    save('T_Grass', tex_grass())
-    save('T_Sand', tex_sand())
-    save('T_Paint', tex_paint())
-    save('T_Water', tex_water())
-    save('T_Glass', tex_glass())
-    save('T_LampGlow', tex_lampglow())
-    save('T_Rust', tex_rust())
+    textures = {
+        'T_Asphalt': tex_asphalt(),
+        'T_Sidewalk': tex_sidewalk(),
+        'T_Concrete': tex_concrete(301, 0.60, 1.0),
+        'T_ConcreteDark': tex_concrete(321, 0.34, 0.5),
+        'T_BrickRed': tex_brick(401, (0.63, 0.28, 0.21), (0.46, 0.22, 0.17), (0.72, 0.70, 0.65)),
+        'T_BrickBrown': tex_brick(431, (0.53, 0.35, 0.25), (0.40, 0.27, 0.20), (0.68, 0.65, 0.58)),
+        'T_Plaster': tex_plaster(501, (0.78, 0.70, 0.56)),
+        'T_PlasterGrey': tex_plaster(531, (0.64, 0.64, 0.62), 0.9),
+        'T_MetalBrushed': tex_metal_brushed(),
+        'T_Corrugated': tex_corrugated(),
+        'T_Wood': tex_wood(700, (0.62, 0.47, 0.31), (0.42, 0.30, 0.18)),
+        'T_WoodDark': tex_wood(730, (0.42, 0.30, 0.19), (0.26, 0.17, 0.10), 0.95),
+        'T_Rubber': tex_rubber(),
+        'T_Grass': tex_grass(),
+        'T_Sand': tex_sand(),
+        'T_Paint': tex_paint(),
+        'T_Water': tex_water(),
+        'T_Glass': tex_glass(),
+        'T_LampGlow': tex_lampglow(),
+        'T_Rust': tex_rust(),
+    }
+    for name, rgb in textures.items():
+        save(name, rgb)
+        if name in NORMAL_DEFS:
+            s, sign = NORMAL_DEFS[name]
+            write_normal(name, np.clip(rgb, 0.0, 1.0), s, sign)
     files = sorted(os.listdir(OUT_DIR))
     print('generated %d files in %s' % (len(files), OUT_DIR))
     for f in files:

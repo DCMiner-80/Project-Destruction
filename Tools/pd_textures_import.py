@@ -109,8 +109,12 @@ def import_textures():
             log('TEX MISSING', path)
             continue
         try:
-            tex.set_editor_property('srgb', True)
-            tex.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_DEFAULT)
+            if name.endswith('_N'):
+                tex.set_editor_property('srgb', False)
+                tex.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_NORMALMAP)
+            else:
+                tex.set_editor_property('srgb', True)
+                tex.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_DEFAULT)
             EAL.save_asset(path)
         except Exception as e:
             log('tex prop ERR', name, e)
@@ -178,6 +182,10 @@ def build_master(tex):
     if mat is None:
         log('MASTER CREATE FAILED')
         return None
+    try:
+        mat.set_editor_property('tangent_space_normal', False)
+    except Exception as e:
+        log('tangent_space_normal ERR', e)
     g = Graph(mat)
 
     scalar = unreal.MaterialExpressionScalarParameter
@@ -262,15 +270,116 @@ def build_master(tex):
     g.link(s1, s2, 'A')
     g.link(mz, s2, 'B')
 
+    # ---- triplanar normal map (world space) + cavity from the normal map B channel ----
+    default_normal = tex.get('T_Asphalt_N')
+    ns_p = g.node(scalar, parameter_name='NormalStrength', default_value=1.0)
+    two_c = g.node(const, r=2.0)
+    one_c = g.node(const, r=1.0)
+    sub_cls = unreal.MaterialExpressionSubtract
+    app_cls = unreal.MaterialExpressionAppendVector
+
+    def decode(sample):
+        m = g.node(mul)
+        g.link(sample, m, 'A')
+        g.link(two_c, m, 'B')
+        s = g.node(sub_cls)
+        g.link(m, s, 'A')
+        g.link(one_c, s, 'B')
+        return s
+
+    def vec3(a, b, c):
+        ab = g.node(app_cls)
+        g.link(a, ab, 'A')
+        g.link(b, ab, 'B')
+        abc = g.node(app_cls)
+        g.link(ab, abc, 'A')
+        g.link(c, abc, 'B')
+        return abc
+
+    def sample_normal(uv):
+        ts = g.node(ts_cls, parameter_name='NormalTex')
+        if default_normal is not None:
+            ts.set_editor_property('texture', default_normal)
+        try:
+            ts.set_editor_property('sampler_type', unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)
+        except Exception as e:
+            log('sampler_type ERR', e)
+        g.link(uv, ts, 'UVs')
+        return decode(ts)
+
+    def add_weighted(terms):
+        acc = None
+        for v, w in terms:
+            t = g.node(mul)
+            g.link(v, t, 'A')
+            g.link(w, t, 'B')
+            if acc is None:
+                acc = t
+            else:
+                a = g.node(add)
+                g.link(acc, a, 'A')
+                g.link(t, a, 'B')
+                acc = a
+        return acc
+
+    decoded = (sample_normal(uv_x), sample_normal(uv_y), sample_normal(uv_z))
+    rx = mask_of(decoded[0], True, False, False)
+    gx_ = mask_of(decoded[0], False, True, False)
+    bx = mask_of(decoded[0], False, False, True)
+    ry = mask_of(decoded[1], True, False, False)
+    gy_ = mask_of(decoded[1], False, True, False)
+    by = mask_of(decoded[1], False, False, True)
+    rz = mask_of(decoded[2], True, False, False)
+    gz_ = mask_of(decoded[2], False, True, False)
+    bz = mask_of(decoded[2], False, False, True)
+    # X wall: U = Y, V = Z -> world (B, R, G).  Y wall: U = X, V = Z -> world (R, B, G).  Floor: (R, G, B).
+    pert = add_weighted([(vec3(bx, rx, gx_), wxn), (vec3(ry, by, gy_), wyn), (vec3(rz, gz_, bz), wzn)])
+    scaled = g.node(mul)
+    g.link(pert, scaled, 'A')
+    g.link(ns_p, scaled, 'B')
+    nsum = g.node(add)
+    g.link(vn, nsum, 'A')
+    g.link(scaled, nsum, 'B')
+    nnorm = g.node(unreal.MaterialExpressionNormalize)
+    g.link(nsum, nnorm)
+    if not (MEL.connect_material_property(nnorm, '', unreal.MaterialProperty.MP_NORMAL)
+            or MEL.connect_material_property(nnorm, 'XYZ', unreal.MaterialProperty.MP_NORMAL)):
+        log('CONNECT FAIL normal')
+
+    cav = g.node(unreal.MaterialExpressionSaturate)
+    g.link(add_weighted([(bx, wxn), (by, wyn), (bz, wzn)]), cav)
+    ao_m = g.node(mul)
+    g.link(cav, ao_m, 'A')
+    g.link(g.node(const, r=0.35), ao_m, 'B')
+    ao = g.node(add)
+    g.link(ao_m, ao, 'A')
+    g.link(g.node(const, r=0.65), ao, 'B')
+
     tint_p = g.node(vector, parameter_name='Tint', default_value=unreal.LinearColor(1.0, 1.0, 1.0, 1.0))
     base = g.node(mul)
     g.link(s2, base, 'A')
     g.link(tint_p, base, 'B')
-    if not MEL.connect_material_property(base, '', unreal.MaterialProperty.MP_BASE_COLOR):
+    base_ao = g.node(mul)
+    g.link(base, base_ao, 'A')
+    g.link(ao, base_ao, 'B')
+    if not MEL.connect_material_property(base_ao, '', unreal.MaterialProperty.MP_BASE_COLOR):
         log('CONNECT FAIL base color')
 
     rough_p = g.node(scalar, parameter_name='Roughness', default_value=0.85)
-    if not MEL.connect_material_property(rough_p, '', unreal.MaterialProperty.MP_ROUGHNESS):
+    rvar_p = g.node(scalar, parameter_name='RoughnessVariation', default_value=0.35)
+    one_minus = g.node(sub_cls)
+    g.link(one_c, one_minus, 'A')
+    g.link(cav, one_minus, 'B')
+    rv = g.node(mul)
+    g.link(one_minus, rv, 'A')
+    g.link(rvar_p, rv, 'B')
+    rfac = g.node(add)
+    g.link(one_c, rfac, 'A')
+    g.link(rv, rfac, 'B')
+    rfinal = g.node(mul)
+    g.link(rough_p, rfinal, 'A')
+    g.link(rfac, rfinal, 'B')
+    if not MEL.connect_material_property(rfinal, '', unreal.MaterialProperty.MP_ROUGHNESS):
         log('CONNECT FAIL roughness')
     metal_p = g.node(scalar, parameter_name='Metallic', default_value=0.0)
     if not MEL.connect_material_property(metal_p, '', unreal.MaterialProperty.MP_METALLIC):
@@ -326,6 +435,15 @@ def build_instances(master, tex):
             mel.set_material_instance_texture_parameter_value(mi, 'BaseColorTex', t)
         else:
             log('MI no texture', name, tex_name)
+        nt = tex.get(tex_name + '_N')
+        if nt is not None:
+            mel.set_material_instance_texture_parameter_value(mi, 'NormalTex', nt)
+        else:
+            log('MI no normal texture', name, tex_name + '_N')
+        smooth = name in ('Glass', 'Water', 'LampGlow')
+        painted = name.startswith('Paint') or name.startswith('Car') or name in ('ConeOrange', 'BinGreen')
+        mel.set_material_instance_scalar_parameter_value(mi, 'NormalStrength', 0.35 if smooth else (0.6 if painted else 1.0))
+        mel.set_material_instance_scalar_parameter_value(mi, 'RoughnessVariation', 0.35)
         mel.set_material_instance_scalar_parameter_value(mi, 'WorldSizeCm', float(size))
         mel.set_material_instance_vector_parameter_value(mi, 'Tint', unreal.LinearColor(tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0))
         mel.set_material_instance_scalar_parameter_value(mi, 'Roughness', float(rough))

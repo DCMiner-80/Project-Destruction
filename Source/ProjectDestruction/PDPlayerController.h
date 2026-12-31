@@ -15,7 +15,7 @@ struct FInputKeyParams;
  *
  * Pause menu: Escape opens a menu (game paused, world frozen, mouse cursor visible) with Resume,
  * mouse sensitivity, invert-Y, field of view, master volume, render scale, FPS limit, game mode
- * (Kill Target / Survival), bot count, bot difficulty, developer mode (unlimited ammo and
+ * (Kill Target / Survival / Hold Zone / Campaign), bot count, bot difficulty, developer mode (unlimited ammo and
  * equipment, no death, starts with the grenade launcher), controls (key bindings page), stats
  * page, restart match and quit game. Keyboard: Up/Down select, Left/Right change, Enter confirm,
  * Esc resume. Mouse: click a value row's left or right half to change it, click an action row to

@@ -66,6 +66,11 @@ EBTNodeResult::Type UBTTask_PDFireAtTarget::ExecuteTask(UBehaviorTreeComponent& 
 			// Match is over: hold fire and go straight to the pause node.
 			return EBTNodeResult::Succeeded;
 		}
+		if (BotAI->IsRetreating())
+		{
+			// Low health: hold fire while the controller moves to cover.
+			return EBTNodeResult::Succeeded;
+		}
 		if (BotAI->IsMelee())
 		{
 			// Melee Rushers never fire: the controller steers them and applies the close-range hit.
@@ -94,6 +99,14 @@ void UBTTask_PDFireAtTarget::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* 
 	// Match ended mid-burst (or while reacting): stop firing at once.
 	const APDBotAIController* BotAI = Cast<APDBotAIController>(OwnerComp.GetAIOwner());
 	if (BotAI != nullptr && BotAI->IsMatchEnded())
+	{
+		Memory->ShotsRemaining = 0;
+		FinishLatentTask(OwnerComp, EBTNodeResult::Succeeded);
+		return;
+	}
+
+	// Low health retreat: stop the burst at once (the controller holds fire anyway).
+	if (BotAI != nullptr && BotAI->IsRetreating())
 	{
 		Memory->ShotsRemaining = 0;
 		FinishLatentTask(OwnerComp, EBTNodeResult::Succeeded);
@@ -209,6 +222,11 @@ EPDFireShotResult UBTTask_PDFireAtTarget::FireSingleShot(UBehaviorTreeComponent&
 
 	// Match over: no new shots even if the task is already in flight.
 	if (BotAI != nullptr && BotAI->IsMatchEnded())
+	{
+		return EPDFireShotResult::Failed;
+	}
+
+	if (BotAI != nullptr && BotAI->IsRetreating())
 	{
 		return EPDFireShotResult::Failed;
 	}

@@ -8,6 +8,7 @@
 
 class USoundBase;
 class USoundAttenuation;
+class UAudioComponent;
 
 /** All gameplay cues played through UPDAudioManagerComponent. Keep in sync with FPDAudioCueSettings defaults. */
 UENUM(BlueprintType)
@@ -66,7 +67,10 @@ namespace PDAudioCues
 
 /**
  * Spatial audio manager for gameplay events (footsteps, landings, shell casings, gunfire, headshot chime).
- * Tick-free: sounds are spawned on events only. Holds no per-frame state.
+ * Gameplay cues are spawned on events only. On the local player pawn a light music tick (20 Hz) runs
+ * dynamic music: a calm exploration loop, a combat loop when the match is live and bots are near or
+ * the player is in a fight (dealt / took damage or fired), and a one-shot sting when the match ends.
+ * Music is 2D and marked as a UI sound, so it keeps playing over the start screen and the pause menu.
  */
 UCLASS(ClassGroup = (ProjectDestruction), meta = (BlueprintSpawnableComponent))
 class PROJECTDESTRUCTION_API UPDAudioManagerComponent : public UActorComponent
@@ -108,6 +112,16 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "PD|Audio")
 	TMap<EPDAudioCue, FPDAudioCueSettings> CueSettings;
 
+	/** Dynamic music waves (default: SW_MusicCalm / SW_MusicCombat / SW_MusicSting under /Game/PD/Audio). */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "PD|Audio")
+	TObjectPtr<USoundBase> MusicCalmSound;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "PD|Audio")
+	TObjectPtr<USoundBase> MusicCombatSound;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "PD|Audio")
+	TObjectPtr<USoundBase> MusicStingSound;
+
 	/**
 	 * Shared 3D attenuation for all spatial cues (sphere shape, linear falloff). Created once as a
 	 * default subobject in the constructor, so every audio manager on every pawn shares one object.
@@ -117,8 +131,19 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
+	/** Loads the music waves and creates the two looping 2D music components once (local player only). */
+	void EnsureMusicReady();
+
+	/** Eases the calm and combat music volumes toward the targets and starts / stops the loops as needed. */
+	void ApplyMusicVolumes(float DeltaSeconds, float TargetCalm, float TargetCombat);
+
+	/** Plays the match-end sting once in 2D. */
+	void PlayMusicSting();
+
 	const FPDAudioCueSettings* FindCueSettings(EPDAudioCue Cue) const;
 
 	/** Returns true when the cue may play now. Marks the cue as played. */
@@ -132,4 +157,29 @@ private:
 
 	/** Seeded in BeginPlay. Deterministic per owner so pitch variation is reproducible. */
 	FRandomStream PitchStream;
+
+	/** Looping 2D music components created for the local player pawn (calm and combat layers). */
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> CalmMusicComp;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> CombatMusicComp;
+
+	/** Current eased music volumes. */
+	float MusicCalmVolume = 0.f;
+	float MusicCombatVolume = 0.f;
+
+	/** World time of the last fight signal (bot near, damage dealt / taken, local gunfire). */
+	float LastCombatActivityTime = -1000.f;
+
+	/** Last seen match damage totals (a rise means the player dealt or took damage). */
+	float LastCombatDamageDealt = 0.f;
+	float LastCombatDamageTaken = 0.f;
+
+	bool bHasCombatStats = false;
+	bool bMusicInitialized = false;
+	bool bMusicStateInitialized = false;
+	bool bLastMatchEnded = false;
+	bool bStingPlayed = false;
+	bool bCombatMusic = false;
 };

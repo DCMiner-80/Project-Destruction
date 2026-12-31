@@ -14,3 +14,9 @@ DerivedDataCache/
 
 # Freebuff Desktop project state (local tool folder)
 .freebuff/
+
+# Packaged standalone build output
+Packaged/
+
+# Python bytecode cache
+__pycache__/

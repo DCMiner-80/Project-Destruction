@@ -39,7 +39,7 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 	// Match over: no more strafe point search or nav queries. Melee Rushers are steered by the controller.
 	if (const APDBotAIController* PDController = Cast<APDBotAIController>(AIController))
 	{
-		if (PDController->IsMatchEnded() || PDController->IsMelee())
+		if (PDController->IsMatchEnded() || PDController->IsMelee() || PDController->IsRetreating())
 		{
 			return EBTNodeResult::Failed;
 		}
@@ -55,16 +55,21 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 		? APDBotAIController::StrafePointKey
 		: BlackboardKey.SelectedKeyName;
 
+	APDBotAIController* PDController = Cast<APDBotAIController>(AIController);
 	const FVector TargetLocation = Target->GetActorLocation();
 	const FVector BotLocation = Pawn->GetActorLocation();
-	const float RingRadius = FMath::Max(StrafeRadius, 50.f);
+	float RingRadius = FMath::Max(StrafeRadius, 50.f);
+	if (PDController != nullptr && PDController->IsSquadPushing())
+	{
+		// Squad push: close in together when the target is hurt or reloading.
+		RingRadius *= 0.65f;
+	}
 	const float SearchRadius = FMath::Max(PointSearchRadius, 25.f);
 	const float MinDistanceSq = FMath::Square(FMath::Max(MinDistanceFromBot, 0.f));
 	const int32 Attempts = FMath::Max(MaxAttempts, 1);
 
 	// Cover and flank: prefer points that the target cannot see, on the bot's own side of the target.
 	const UWorld* CoverWorld = Pawn->GetWorld();
-	const APDBotAIController* PDController = Cast<APDBotAIController>(AIController);
 	const float FlankSide = PDController ? PDController->GetFlankSide() : 1.f;
 	const FVector ToBot = BotLocation - TargetLocation;
 	const float BotAngle = FMath::Atan2(ToBot.Y, ToBot.X);
@@ -110,6 +115,11 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 
 		if (FVector::DistSquared2D(Candidate, BotLocation) < MinDistanceSq)
 		{
+			continue;
+		}
+		if (PDController != nullptr && PDController->IsStrafePointTaken(Candidate, 180.f))
+		{
+			// Another bot already claimed this spot: do not stack on the same point.
 			continue;
 		}
 
@@ -164,6 +174,10 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 				{
 					continue;
 				}
+				if (PDController != nullptr && PDController->IsStrafePointTaken(Candidate, 180.f))
+				{
+					continue;
+				}
 				if (World->OverlapBlockingTestByChannel(CandidateCenter, FQuat::Identity, ECC_Pawn, CapsuleShape, Params))
 				{
 					continue;
@@ -187,6 +201,10 @@ EBTNodeResult::Type UBTTask_PDSelectStrafePoint::ExecuteTask(UBehaviorTreeCompon
 		}
 	}
 
+	if (PDController != nullptr)
+	{
+		PDController->ClaimStrafePoint(ChosenPoint);
+	}
 	Blackboard->SetValueAsVector(ResultKey, ChosenPoint);
 	UE_LOG(LogPD, Verbose, TEXT("BTTask_PDSelectStrafePoint: %s at %s -> %s kind=%s"),
 		*Pawn->GetName(), *BotLocation.ToCompactString(), *ChosenPoint.ToCompactString(), PointKind);

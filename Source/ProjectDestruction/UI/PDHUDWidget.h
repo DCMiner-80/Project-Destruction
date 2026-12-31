@@ -9,6 +9,8 @@
 #include "PDHUDWidget.generated.h"
 
 class APDCharacter;
+class APDGameMode;
+class APDPlayerController;
 class UPDWeaponComponent;
 class UPDHealthComponent;
 class UPDEquipmentComponent;
@@ -144,6 +146,15 @@ private:
 	/** Moves the grain offset to a new random position and repaints the HUD. Runs on the grain timer. */
 	void AdvanceGrain();
 
+	/** Clears the onboarding checklist (new match or new bound character). */
+	void ResetTutorialState();
+
+	/** True when every onboarding checklist item is done. */
+	bool IsTutorialComplete() const;
+
+	/** Updates the onboarding checklist flags from player state (runs on the 0.25 s refresh timer). */
+	void UpdateTutorialState(const APDGameMode* GameMode, const APDPlayerController* PDController);
+
 	/** Adds dynamic delegate bindings to the cached weak component pointers. */
 	void BindDelegates();
 
@@ -197,6 +208,18 @@ private:
 
 	/** Slate brush that draws GrainTexture as full-screen grain tiles. */
 	FSlateBrush GrainBrush;
+
+	/** Onboarding checklist state (first TutorialSeconds of a live match). */
+	bool bTutorialMove = false;
+	bool bTutorialFire = false;
+	bool bTutorialReload = false;
+	bool bTutorialThrowable = false;
+	bool bTutorialMOAB = false;
+	bool bTutorialVehicle = false;
+	bool bTutorialStateValid = false;
+	int32 TutorialLastAmmo = -1;
+	FName TutorialLastWeaponId;
+	float TutorialLastMatchElapsed = 0.f;
 
 	/** Current grain tile offset in Slate units (0..grain tile size). */
 	FVector2f GrainOffset = FVector2f::ZeroVector;

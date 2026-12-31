@@ -12,6 +12,10 @@
 #include "BehaviorTree/Tasks/BTTask_Wait.h"
 #include "BTTask_PDFireAtTarget.h"
 #include "PDGameMode.h"
+#include "Movement/PDCharacter.h"
+#include "NavigationSystem.h"
+#include "PDCoreTypes.h"
+#include "Weapons/PDWeaponComponent.h"
 #include "PDHealthComponent.h"
 #include "BTTask_PDSelectStrafePoint.h"
 #include "BTTask_PDStrafeToTarget.h"
@@ -50,6 +54,24 @@ namespace
 	constexpr float PDBotBaseReactionDelay = 1.1f;
 	constexpr float PDBotBasePauseWait = 1.5f;
 	constexpr float PDBotBasePauseDeviation = 0.6f;
+
+	// Squad behaviour: low health retreat, squad push on a hurt or reloading target, strafe point spacing.
+	constexpr float PDBotLowHealthFraction = 0.3f;
+	constexpr float PDBotPushHealthFraction = 0.4f;
+	constexpr float PDBotRetreatMoveInterval = 2.5f;
+	constexpr float PDBotRetreatSearchRadius = 800.f;
+	constexpr float PDBotStrafeSpacingCm = 180.f;
+	constexpr double PDStrafeClaimLifeSeconds = 5.0;
+
+	// In-flight strafe point claims per world, so bots do not stack on the same spot (game thread only).
+	struct FPDStrafeClaimEntry
+	{
+		TWeakObjectPtr<APDBotAIController> Controller;
+		TWeakObjectPtr<const UWorld> World;
+		FVector Point = FVector::ZeroVector;
+		double Time = 0.0;
+	};
+	TArray<FPDStrafeClaimEntry> GPDStrafeClaims;
 }
 
 APDBotAIController::APDBotAIController()
@@ -97,6 +119,11 @@ void APDBotAIController::OnPossess(APawn* InPawn)
 	LastFleeTime = -1000.f;
 	LastDodgeTime = -1000.f;
 	bDodgeToRight = true;
+	bRetreating = false;
+	bSquadPushing = false;
+	RetreatPathRetry = 0.f;
+	SquadScanCooldown = 0.f;
+	LastSquadLogTime = -1000.f;
 	ApplyArchetypeMovement();
 
 	// Bind the damage delegate of the new pawn's health component (unbind a previous one first).
@@ -219,6 +246,8 @@ void APDBotAIController::OnUnPossess()
 		OldHealth->OnDamaged.RemoveDynamic(this, &APDBotAIController::HandleOwnerDamaged);
 	}
 	BoundHealth.Reset();
+	bRetreating = false;
+	bSquadPushing = false;
 	Super::OnUnPossess();
 }
 
@@ -269,6 +298,10 @@ void APDBotAIController::Tick(float DeltaSeconds)
 
 	// React to threats (short-fuse throwables, incoming MOAB bombers) before any other movement logic.
 	UpdateThreatReaction(ControlledPawn, DeltaSeconds);
+
+	// Squad behaviour: push together on a hurt or reloading target, and move to cover when hurt.
+	UpdateSquadPush(ControlledPawn, DeltaSeconds);
+	UpdateLowHealthRetreat(ControlledPawn, DeltaSeconds);
 
 	// No target yet: walk the navmesh toward the player until sight (25 m + line of sight) picks them up.
 	// While TargetActor is null the behavior tree tasks do not move the pawn, so this path does not fight them.
@@ -708,13 +741,218 @@ float APDBotAIController::GetBotAimSpreadDegrees() const
 
 // (Melee Rusher profile: no shots; UpdateMelee steers the bot and applies the hit damage.)
 
+void APDBotAIController::ClaimStrafePoint(const FVector& Point)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	for (int32 Index = GPDStrafeClaims.Num() - 1; Index >= 0; --Index)
+	{
+		const FPDStrafeClaimEntry& Entry = GPDStrafeClaims[Index];
+		if (!Entry.Controller.IsValid() || Entry.World.Get() != World || (Now - Entry.Time) > PDStrafeClaimLifeSeconds)
+		{
+			GPDStrafeClaims.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+	}
+	for (FPDStrafeClaimEntry& Entry : GPDStrafeClaims)
+	{
+		if (Entry.Controller.Get() == this)
+		{
+			Entry.Point = Point;
+			Entry.Time = Now;
+			return;
+		}
+	}
+	FPDStrafeClaimEntry NewEntry;
+	NewEntry.Controller = this;
+	NewEntry.World = World;
+	NewEntry.Point = Point;
+	NewEntry.Time = Now;
+	GPDStrafeClaims.Add(NewEntry);
+}
+
+bool APDBotAIController::IsStrafePointTaken(const FVector& Point, float MinDistance) const
+{
+	const UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return false;
+	}
+	const double Now = World->GetTimeSeconds();
+	const float MinDistSq = FMath::Square(FMath::Max(MinDistance, 0.f));
+	for (const FPDStrafeClaimEntry& Entry : GPDStrafeClaims)
+	{
+		const APDBotAIController* Other = Entry.Controller.Get();
+		if (Other == nullptr || Other == this || Entry.World.Get() != World || Other->GetPawn() == nullptr)
+		{
+			continue;
+		}
+		if ((Now - Entry.Time) <= PDStrafeClaimLifeSeconds && FVector::DistSquared2D(Entry.Point, Point) < MinDistSq)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void APDBotAIController::UpdateSquadPush(APawn* ControlledPawn, float DeltaSeconds)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || ControlledPawn == nullptr)
+	{
+		bSquadPushing = false;
+		return;
+	}
+	SquadScanCooldown -= DeltaSeconds;
+	if (SquadScanCooldown > 0.f)
+	{
+		return;
+	}
+	SquadScanCooldown = 0.4f;
+
+	AActor* Target = GetTargetActor();
+	const bool bWasPushing = bSquadPushing;
+	bSquadPushing = false;
+	if (IsValid(Target))
+	{
+		const UPDHealthComponent* TargetHealth = Target->FindComponentByClass<UPDHealthComponent>();
+		const bool bTargetHurt = TargetHealth != nullptr && !TargetHealth->IsDead() && TargetHealth->GetHealthPercent() <= PDBotPushHealthFraction;
+		bool bTargetReloading = false;
+		if (const APDCharacter* TargetChar = Cast<APDCharacter>(Target))
+		{
+			const UPDWeaponComponent* Weapon = TargetChar->GetWeaponComponent();
+			bTargetReloading = Weapon != nullptr && Weapon->IsReloading();
+		}
+		bSquadPushing = bTargetHurt || bTargetReloading;
+	}
+	const float Now = World->GetTimeSeconds();
+	if (bSquadPushing && !bWasPushing && (Now - LastSquadLogTime) > 2.f)
+	{
+		LastSquadLogTime = Now;
+		UE_LOG(LogPD, Log, TEXT("PD bots: %s squad push (target reloading or hurt)."), *GetNameSafe(this));
+	}
+}
+
+void APDBotAIController::UpdateLowHealthRetreat(APawn* ControlledPawn, float DeltaSeconds)
+{
+	UWorld* World = GetWorld();
+	const UPDHealthComponent* Health = ControlledPawn ? ControlledPawn->FindComponentByClass<UPDHealthComponent>() : nullptr;
+	const bool bLowHealth = World != nullptr && ControlledPawn != nullptr && !IsMelee()
+		&& Health != nullptr && !Health->IsDead() && Health->GetHealthPercent() <= PDBotLowHealthFraction;
+	AActor* Target = GetTargetActor();
+	if (!bLowHealth || !IsValid(Target))
+	{
+		bRetreating = false;
+		return;
+	}
+	const float Now = World->GetTimeSeconds();
+	RetreatPathRetry -= DeltaSeconds;
+	if ((Now - LastFleeTime) < 1.0f)
+	{
+		// A throwable or MOAB flee order owns the move first.
+		return;
+	}
+	const UPathFollowingComponent* RetreatPath = GetPathFollowingComponent();
+	const bool bPathIdle = RetreatPath == nullptr || RetreatPath->GetStatus() == EPathFollowingStatus::Idle;
+	if (!bPathIdle || RetreatPathRetry > 0.f)
+	{
+		return;
+	}
+
+	FVector CoverPoint = FVector::ZeroVector;
+	if (!FindCoverPoint(ControlledPawn, Target->GetActorLocation(), CoverPoint))
+	{
+		// No covered spot nearby: keep fighting instead of freezing in the open.
+		bRetreating = false;
+		RetreatPathRetry = 1.0f;
+		return;
+	}
+
+	ClaimStrafePoint(CoverPoint);
+	const bool bWasRetreating = bRetreating;
+	if (FVector::DistSquared2D(CoverPoint, ControlledPawn->GetActorLocation()) < FMath::Square(120.f))
+	{
+		// Already in cover: hold here while health regenerates.
+		bRetreating = true;
+		RetreatPathRetry = 1.0f;
+	}
+	else if (IssueFleeMove(CoverPoint))
+	{
+		bRetreating = true;
+		RetreatPathRetry = PDBotRetreatMoveInterval;
+	}
+	else
+	{
+		RetreatPathRetry = 0.6f;
+	}
+
+	if (bRetreating && !bWasRetreating)
+	{
+		UE_LOG(LogPD, Log, TEXT("PD bots: %s low health retreat (hp=%.0f%%)."), *GetNameSafe(this), Health->GetHealthPercent() * 100.f);
+	}
+}
+
+bool APDBotAIController::FindCoverPoint(APawn* ControlledPawn, const FVector& ThreatLocation, FVector& OutPoint)
+{
+	const UWorld* World = GetWorld();
+	if (World == nullptr || ControlledPawn == nullptr)
+	{
+		return false;
+	}
+	const FVector PawnLocation = ControlledPawn->GetActorLocation();
+	const FVector ThreatEye = ThreatLocation + FVector(0.f, 0.f, 60.f);
+	FCollisionQueryParams SightParams(SCENE_QUERY_STAT(PDBotCoverSearch), false, ControlledPawn);
+	if (const AActor* Target = GetTargetActor())
+	{
+		SightParams.AddIgnoredActor(Target);
+	}
+	for (int32 Attempt = 0; Attempt < 8; ++Attempt)
+	{
+		FVector Candidate = FVector::ZeroVector;
+		if (!UNavigationSystemV1::K2_GetRandomReachablePointInRadius(this, PawnLocation, Candidate, PDBotRetreatSearchRadius))
+		{
+			continue;
+		}
+		if (FVector::DistSquared2D(Candidate, PawnLocation) < FMath::Square(150.f))
+		{
+			continue;
+		}
+		if (IsStrafePointTaken(Candidate, PDBotStrafeSpacingCm))
+		{
+			continue;
+		}
+		FHitResult SightHit;
+		if (World->LineTraceSingleByChannel(SightHit, ThreatEye, Candidate + FVector(0.f, 0.f, 100.f), PDChannels::WeaponTrace, SightParams))
+		{
+			OutPoint = Candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
 void APDBotAIController::HandleOwnerDamaged(float DamageAmount, FVector SourceLocation, bool bLethal)
 {
 	if (bLethal || DamageAmount <= 0.f)
 	{
 		return;
 	}
-	StartDodge();
+	if (bRetreating)
+	{
+		return;
+	}
+	RetreatPathRetry = 0.f;
+	const APawn* ControlledPawn = GetPawn();
+	const UPDHealthComponent* Health = ControlledPawn ? ControlledPawn->FindComponentByClass<UPDHealthComponent>() : nullptr;
+	if (Health != nullptr && Health->GetHealthPercent() <= PDBotLowHealthFraction)
+	{
+		// Low health: the next Tick picks a cover point instead of a sideways dodge.
+		return;
+	}
+	StartDodge(&SourceLocation);
 }
 
 bool APDBotAIController::IssueFleeMove(const FVector& Destination)
@@ -735,7 +973,7 @@ bool APDBotAIController::IssueFleeMove(const FVector& Destination)
 	return false;
 }
 
-void APDBotAIController::StartDodge()
+void APDBotAIController::StartDodge(const FVector* SourceLocation)
 {
 	UWorld* World = GetWorld();
 	APawn* ControlledPawn = GetPawn();
@@ -748,7 +986,21 @@ void APDBotAIController::StartDodge()
 	{
 		return;
 	}
-	const FVector Side = ControlledPawn->GetActorRightVector() * (bDodgeToRight ? 1.f : -1.f);
+	FVector Side = ControlledPawn->GetActorRightVector() * (bDodgeToRight ? 1.f : -1.f);
+	if (SourceLocation != nullptr)
+	{
+		// Dodge to the side of the incoming shot line instead of fixed left / right.
+		const FVector ToAttacker = (*SourceLocation - ControlledPawn->GetActorLocation()).GetSafeNormal2D();
+		if (!ToAttacker.IsNearlyZero())
+		{
+			FVector Lateral(-ToAttacker.Y, ToAttacker.X, 0.f);
+			if (FVector::DotProduct(Lateral, Side) < 0.f)
+			{
+				Lateral = -Lateral;
+			}
+			Side = Lateral;
+		}
+	}
 	const FVector Destination = ControlledPawn->GetActorLocation() + Side * 350.f;
 	if (IssueFleeMove(Destination))
 	{

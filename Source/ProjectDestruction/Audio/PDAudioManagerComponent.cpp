@@ -1,9 +1,15 @@
 #include "Audio/PDAudioManagerComponent.h"
 
+#include "Components/AudioComponent.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "ProjectDestruction.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Pawn.h"
 #include "Kismet/GameplayStatics.h"
+#include "Movement/PDCharacter.h"
+#include "PDGameMode.h"
+#include "PDPlayerController.h"
 #include "Sound/SoundAttenuation.h"
 #include "Sound/SoundBase.h"
 
@@ -17,6 +23,17 @@ namespace
 	constexpr float PDShellCasingVolume = 0.8f;
 	constexpr float PDGunfireVolumeFirstPerson = 1.05f;
 	constexpr float PDGunfireVolumeThirdPerson = 0.85f;
+
+	// Dynamic music: calm / combat targets, title screen level, fade speed, sting and combat detection.
+	constexpr float PDMusicCalmVolume = 0.30f;
+	constexpr float PDMusicCombatVolume = 0.42f;
+	constexpr float PDMusicTitleVolume = 0.26f;
+	constexpr float PDMusicFadeSpeed = 2.2f;
+	constexpr float PDMusicStingVolume = 0.9f;
+	constexpr float PDMusicStopThreshold = 0.002f;
+	constexpr float PDCombatBotRadius = 1500.f;
+	constexpr float PDCombatHoldSeconds = 4.0f;
+	constexpr float PDMusicTickInterval = 0.05f;
 
 	/** Maps a weapon sound class to its gunfire cue. */
 	EPDAudioCue GunfireCueForClass(EPDWeaponSoundClass SoundClass)
@@ -59,8 +76,10 @@ namespace
 
 UPDAudioManagerComponent::UPDAudioManagerComponent()
 {
-	// Event-driven only: no tick.
-	PrimaryComponentTick.bCanEverTick = false;
+	// Light music tick (20 Hz). Gameplay cues stay event-driven. Ticks while paused so the title music starts on the start screen.
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bTickEvenWhenPaused = true;
+	PrimaryComponentTick.TickInterval = PDMusicTickInterval;
 	PitchStream.Initialize(0);
 
 	// One shared attenuation subobject on the class defaults: no per-instance allocation and no extra asset.
@@ -181,6 +200,11 @@ void UPDAudioManagerComponent::PlayShellCasing(FVector Location)
 void UPDAudioManagerComponent::PlayGunfire(FVector Location, bool bFirstPerson, EPDWeaponSoundClass SoundClass)
 {
 	UE_LOG(LogPD, Verbose, TEXT("PDAudio: gunfire class=%d firstPerson=%d"), static_cast<int32>(SoundClass), bFirstPerson ? 1 : 0);
+	if (bFirstPerson && GetWorld())
+	{
+		// Local gunfire is a fight signal for the combat music mood.
+		LastCombatActivityTime = GetWorld()->GetTimeSeconds();
+	}
 	PlayCue(
 		GunfireCueForClass(SoundClass),
 		Location,
@@ -271,4 +295,217 @@ float UPDAudioManagerComponent::NextPitch(const FPDAudioCueSettings& Settings)
 		return PitchStream.FRandRange(Settings.MinPitch, Settings.MaxPitch);
 	}
 	return Settings.MinPitch;
+}
+
+void UPDAudioManagerComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (CalmMusicComp)
+	{
+		CalmMusicComp->Stop();
+	}
+	if (CombatMusicComp)
+	{
+		CombatMusicComp->Stop();
+	}
+	CalmMusicComp = nullptr;
+	CombatMusicComp = nullptr;
+
+	Super::EndPlay(EndPlayReason);
+}
+
+void UPDAudioManagerComponent::PlayMusicSting()
+{
+	if (!GetWorld())
+	{
+		return;
+	}
+	if (!MusicStingSound)
+	{
+		MusicStingSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/PD/Audio/SW_MusicSting.SW_MusicSting"));
+	}
+	if (MusicStingSound)
+	{
+		UGameplayStatics::SpawnSound2D(this, MusicStingSound, PDMusicStingVolume);
+	}
+}
+
+void UPDAudioManagerComponent::EnsureMusicReady()
+{
+	if (bMusicInitialized)
+	{
+		return;
+	}
+	bMusicInitialized = true;
+
+	if (!MusicCalmSound)
+	{
+		MusicCalmSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/PD/Audio/SW_MusicCalm.SW_MusicCalm"));
+	}
+	if (!MusicCombatSound)
+	{
+		MusicCombatSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/PD/Audio/SW_MusicCombat.SW_MusicCombat"));
+	}
+	if (!MusicStingSound)
+	{
+		MusicStingSound = LoadObject<USoundBase>(nullptr, TEXT("/Game/PD/Audio/SW_MusicSting.SW_MusicSting"));
+	}
+
+	// 2D loops, not auto-destroyed so the same components can fade between calm and combat.
+	if (MusicCalmSound)
+	{
+		CalmMusicComp = UGameplayStatics::CreateSound2D(this, MusicCalmSound, 0.f, 1.f, 0.f, nullptr, false, false);
+	}
+	if (MusicCombatSound)
+	{
+		CombatMusicComp = UGameplayStatics::CreateSound2D(this, MusicCombatSound, 0.f, 1.f, 0.f, nullptr, false, false);
+	}
+	if (CalmMusicComp)
+	{
+		CalmMusicComp->bIsUISound = true;
+	}
+	if (CombatMusicComp)
+	{
+		CombatMusicComp->bIsUISound = true;
+	}
+	UE_LOG(LogPD, Verbose, TEXT("PDAudio: music ready calm=%d combat=%d sting=%d"),
+		MusicCalmSound ? 1 : 0, MusicCombatSound ? 1 : 0, MusicStingSound ? 1 : 0);
+}
+
+void UPDAudioManagerComponent::ApplyMusicVolumes(float DeltaSeconds, float TargetCalm, float TargetCombat)
+{
+	auto UpdateComp = [DeltaSeconds](UAudioComponent* Comp, float& Current, float Target)
+	{
+		Current = FMath::FInterpTo(Current, Target, DeltaSeconds, PDMusicFadeSpeed);
+		if (!Comp)
+		{
+			return;
+		}
+		if (Current <= PDMusicStopThreshold)
+		{
+			Current = 0.f;
+			if (Comp->IsPlaying())
+			{
+				Comp->Stop();
+			}
+			return;
+		}
+		if (!Comp->IsPlaying())
+		{
+			Comp->Play();
+		}
+		Comp->SetVolumeMultiplier(Current);
+	};
+
+	UpdateComp(CalmMusicComp, MusicCalmVolume, TargetCalm);
+	UpdateComp(CombatMusicComp, MusicCombatVolume, TargetCombat);
+}
+
+void UPDAudioManagerComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+	APawn* OwnerPawn = Cast<APawn>(GetOwner());
+	UWorld* World = GetWorld();
+	if (!World || !OwnerPawn || !OwnerPawn->IsPlayerControlled() || !OwnerPawn->IsLocallyControlled())
+	{
+		// Music runs only on the local player pawn; bot pawns skip it.
+		return;
+	}
+	EnsureMusicReady();
+
+	APDPlayerController* PC = Cast<APDPlayerController>(OwnerPawn->GetController());
+
+	// Start screen (also paused): quiet title music only.
+	if (PC && PC->IsStartMenuOpen())
+	{
+		ApplyMusicVolumes(DeltaTime, PDMusicTitleVolume, 0.f);
+		return;
+	}
+	// Pause menu or any other pause: freeze the mood. The current music keeps playing as a UI sound.
+	if (World->IsPaused() || (PC && PC->IsPauseMenuOpen()))
+	{
+		return;
+	}
+
+	const float Now = World->GetTimeSeconds();
+	APDGameMode* GameMode = World->GetAuthGameMode<APDGameMode>();
+	float TargetCalm = PDMusicCalmVolume;
+	float TargetCombat = 0.f;
+	bool bWantCombat = false;
+
+	if (GameMode)
+	{
+		const bool bEnded = GameMode->GetMatchPhase() == EPDMatchPhase::Ended;
+		if (!bMusicStateInitialized)
+		{
+			bMusicStateInitialized = true;
+			bLastMatchEnded = bEnded;
+		}
+		if (bEnded)
+		{
+			// Match over: music fades out and the sting plays once on the Playing -> Ended change.
+			TargetCalm = 0.f;
+			if (!bLastMatchEnded && !bStingPlayed)
+			{
+				PlayMusicSting();
+				bStingPlayed = true;
+				UE_LOG(LogPD, Verbose, TEXT("PDAudio: music sting (match ended)"));
+			}
+		}
+		else
+		{
+			bStingPlayed = false;
+
+			// Damage dealt / taken starts the combat mood; a fall in the totals means a match restart.
+			const float Dealt = GameMode->GetMatchDamageDealt();
+			const float Taken = GameMode->GetMatchDamageTaken();
+			if (bHasCombatStats)
+			{
+				if (Dealt < LastCombatDamageDealt || Taken < LastCombatDamageTaken)
+				{
+					LastCombatActivityTime = -1000.f;
+				}
+				else if (Dealt > LastCombatDamageDealt + 0.001f || Taken > LastCombatDamageTaken + 0.001f)
+				{
+					LastCombatActivityTime = Now;
+				}
+			}
+			LastCombatDamageDealt = Dealt;
+			LastCombatDamageTaken = Taken;
+			bHasCombatStats = true;
+
+			// A live bot inside the engagement radius keeps the combat mood on (vehicles and dead bots are ignored).
+			const float RadiusSq = FMath::Square(PDCombatBotRadius);
+			const FVector OwnerLocation = OwnerPawn->GetActorLocation();
+			for (TActorIterator<APDCharacter> It(World); It; ++It)
+			{
+				const APDCharacter* Bot = *It;
+				if (Bot == nullptr || Bot == OwnerPawn || Bot->IsPlayerControlled() || Bot->IsDead())
+				{
+					continue;
+				}
+				if (FVector::DistSquared(Bot->GetActorLocation(), OwnerLocation) <= RadiusSq)
+				{
+					LastCombatActivityTime = Now;
+					break;
+				}
+			}
+
+			bWantCombat = (Now - LastCombatActivityTime) < PDCombatHoldSeconds;
+			if (bWantCombat)
+			{
+				TargetCalm = 0.f;
+				TargetCombat = PDMusicCombatVolume;
+			}
+		}
+		bLastMatchEnded = bEnded;
+	}
+
+	if (bWantCombat != bCombatMusic)
+	{
+		bCombatMusic = bWantCombat;
+		UE_LOG(LogPD, Verbose, TEXT("PDAudio: music mood %s"), bCombatMusic ? TEXT("combat") : TEXT("calm"));
+	}
+
+	ApplyMusicVolumes(DeltaTime, TargetCalm, TargetCombat);
 }

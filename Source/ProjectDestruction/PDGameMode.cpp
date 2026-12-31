@@ -41,6 +41,7 @@ const TCHAR* PDGetGameModeLabel(EPDGameModeType Type)
 	{
 	case EPDGameModeType::Survival: return TEXT("Survival");
 	case EPDGameModeType::HoldZone: return TEXT("Hold Zone");
+	case EPDGameModeType::Campaign: return TEXT("Campaign");
 	default: return TEXT("Kill Target");
 	}
 }
@@ -84,7 +85,22 @@ namespace
 		{
 		case EPDGameModeType::Survival: return TEXT("survival");
 		case EPDGameModeType::HoldZone: return TEXT("holdzone");
+		case EPDGameModeType::Campaign: return TEXT("campaign");
 		default: return TEXT("killtarget");
+		}
+	}
+
+	/** Short bot name for the kill feed. */
+	const TCHAR* PDBotFeedName(int32 Archetype)
+	{
+		switch (Archetype)
+		{
+		case 0: return TEXT("RIFLE BOT");
+		case 1: return TEXT("SMG BOT");
+		case 2: return TEXT("LMG BOT");
+		case 3: return TEXT("SNIPER BOT");
+		case 4: return TEXT("RUSHER");
+		default: return TEXT("BOT");
 		}
 	}
 
@@ -99,6 +115,19 @@ namespace
 	const TCHAR* const PDDevGrenadeLauncherId = TEXT("GL_PD_M32");
 	constexpr int32 PDMinRequestedBots = 1;
 	constexpr int32 PDMaxRequestedBots = 8;
+
+	// Boss tuning: 4x health and a bigger body. Used by the Survival boss wave and the Campaign boss.
+	constexpr float PDBossHealthMultiplier = 4.f;
+	constexpr float PDBossBodyScale = 1.25f;
+	constexpr int32 PDBossArchetype = 2;
+	constexpr int32 PDSurvivalBossWaveInterval = 5;
+
+	// Campaign: missions and their targets.
+	constexpr int32 PDCampaignKillsMission1 = 3;
+	constexpr int32 PDCampaignPropsMission2 = 6;
+	constexpr float PDCampaignHoldSecondsMission3 = 10.f;
+	constexpr int32 PDCampaignKillsMission4 = 5;
+	constexpr float PDCampaignAdvanceDelay = 1.5f;
 }
 
 APDGameMode::APDGameMode()
@@ -151,6 +180,19 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	MatchDamageTaken = 0.f;
 	MatchPropsDestroyed = 0;
 	MatchVehiclesDestroyed = 0;
+	KillFeed.Reset();
+	KillFeedSerial = 0;
+	bWasPlayerDead = false;
+	CampaignMission = 0;
+	CampaignAdvanceTimer = 0.f;
+	bCampaignMissionDone = false;
+	CampaignKillsStart = 0;
+	CampaignPropsStart = 0;
+	CampaignZoneSeconds = 0.f;
+	bCampaignBossDefeated = false;
+	bBossWave = false;
+	BossHealthPercent = -1.f;
+	ActiveBoss = nullptr;
 
 	// Saved settings (pause menu): bot count for the next match and bot difficulty.
 	RequestedBotCount = FMath::Clamp(TestBotCount, PDMinRequestedBots, PDMaxRequestedBots);
@@ -172,14 +214,14 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 	int32 LoadedGameMode = static_cast<int32>(GameModeType);
 	if (GConfig && GConfig->GetInt(PDGameSettingsSection, PDGameModeKey, LoadedGameMode, GGameUserSettingsIni))
 	{
-		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(LoadedGameMode, 0, 2));
+		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(LoadedGameMode, 0, 3));
 	}
 
-	// Optional map URL option: ?Mode=0|1|2 selects the match type for this run only.
+	// Optional map URL option: ?Mode=0|1|2|3 selects the match type for this run only.
 	const FString ModeOption = UGameplayStatics::ParseOption(Options, TEXT("Mode"));
 	if (!ModeOption.IsEmpty())
 	{
-		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(FCString::Atoi(*ModeOption), 0, 2));
+		GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(FCString::Atoi(*ModeOption), 0, 3));
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: Mode option '%s' -> %s."), *ModeOption, PDGetGameModeLabel(GameModeType));
 	}
 
@@ -329,9 +371,13 @@ void APDGameMode::StartPlay()
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: start weapon slot=%d (%d/%d unlocked), total kills=%d."), SelectedStartWeapon, GetUnlockedWeaponCount(), PDWeaponCatalog::GetWeaponCount(), TotalKills);
 	SpawnTestBots();
 	SpawnVehicles();
-	if (IsHoldZone())
+	if (IsHoldZone() || IsCampaign())
 	{
 		PickZoneCenter();
+	}
+	if (IsCampaign())
+	{
+		StartCampaignMission(1);
 	}
 	StartAmbientNoise();
 	StartNightAmbient();
@@ -467,6 +513,30 @@ void APDGameMode::Tick(float DeltaSeconds)
 		}
 	}
 
+	// Boss health for the HUD (live boss only).
+	if (const APDCharacter* Boss = ActiveBoss.Get())
+	{
+		if (!Boss->IsDead())
+		{
+			if (const UPDHealthComponent* BossHealth = Boss->FindComponentByClass<UPDHealthComponent>())
+			{
+				BossHealthPercent = BossHealth->GetHealthPercent();
+			}
+		}
+	}
+
+	// Kill feed: player death line.
+	{
+		const APDCharacter* PlayerChar = GetPlayerCharacter();
+		const bool bPlayerDeadNow = PlayerChar != nullptr && PlayerChar->IsDead();
+		if (bPlayerDeadNow && !bWasPlayerDead && MatchPhase == EPDMatchPhase::Playing)
+		{
+			AddKillFeed(TEXT("BOT  >  YOU"));
+			UE_LOG(LogPD, Log, TEXT("PDKillFeed: player died."));
+		}
+		bWasPlayerDead = bPlayerDeadNow;
+	}
+
 	// Survival: the run ends when the player dies.
 	if (IsSurvival() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.5f)
 	{
@@ -484,6 +554,12 @@ void APDGameMode::Tick(float DeltaSeconds)
 	if (IsHoldZone() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.25f)
 	{
 		UpdateHoldZone(DeltaSeconds);
+	}
+
+	// Campaign: five missions in one match.
+	if (IsCampaign() && MatchPhase == EPDMatchPhase::Playing && MatchElapsedSeconds > 0.25f)
+	{
+		UpdateCampaign(DeltaSeconds);
 	}
 }
 
@@ -1008,6 +1084,7 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			++PlayerKills;
 			PlayerScore += 100;
 			UE_LOG(LogPD, Log, TEXT("PDGameMode: player kill #%d (%s)."), PlayerKills, *Bot->GetName());
+			AddKillFeed(FString::Printf(TEXT("YOU  >  %s"), Slot.bBoss ? TEXT("BOSS") : PDBotFeedName(Slot.Archetype)));
 			// Score popup at the dead bot and a health pickup where it fell.
 			AddScorePopup(100, Bot->GetActorLocation());
 			SpawnHealthPickup(Bot->GetActorLocation());
@@ -1026,6 +1103,20 @@ void APDGameMode::ProcessDeadBots(bool bCountForPlayer)
 			{
 				EndMatch();
 			}
+		}
+
+		if (Slot.bBoss)
+		{
+			// Boss: no normal respawn. Clear the boss HUD state and flag the Campaign boss kill.
+			UE_LOG(LogPD, Log, TEXT("PDBoss: boss defeated"));
+			BossHealthPercent = -1.f;
+			bBossWave = false;
+			ActiveBoss = nullptr;
+			if (IsCampaign())
+			{
+				bCampaignBossDefeated = true;
+			}
+			continue;
 		}
 
 		if (IsSurvival())
@@ -1081,6 +1172,9 @@ void APDGameMode::StartNextSurvivalWave()
 	}
 	++SurvivalWave;
 	bSurvivalWavePending = true;
+	bBossWave = false;
+	BossHealthPercent = -1.f;
+	ActiveBoss = nullptr;
 	UWorld* World = GetWorld();
 
 	// Remove the dead wave (bots and their AI controllers).
@@ -1126,6 +1220,25 @@ void APDGameMode::StartNextSurvivalWave()
 		{
 			BotSlots[SlotIndex].Pawn = Bot;
 			SpawnedBots.Add(Bot);
+		}
+	}
+	// Every fifth wave adds one boss bot (4x health, bigger body).
+	if (SurvivalWave % PDSurvivalBossWaveInterval == 0)
+	{
+		const float BossAngle = 2.f * PI * (SurvivalWave % 7);
+		const FVector BossFallback = PlayerLocation + FVector(FMath::Cos(BossAngle), FMath::Sin(BossAngle), 0.f) * (BotSpawnRadius * 1.3f) + FVector(0.f, 0.f, FMath::Max(0.f, BotSpawnZOffset));
+		const FTransform BossTransform = PickBotSpawnTransform(BossFallback);
+		if (APDCharacter* Boss = SpawnBossAtTransform(BossTransform))
+		{
+			const UPDHealthComponent* BossHealth = Boss->FindComponentByClass<UPDHealthComponent>();
+			bBossWave = true;
+			BossHealthPercent = 1.f;
+			ActiveBoss = Boss;
+			UE_LOG(LogPD, Log, TEXT("PDBoss: boss spawned wave=%d hp=%.0f"), SurvivalWave, BossHealth ? BossHealth->GetMaxHealth() : 0.f);
+		}
+		else
+		{
+			UE_LOG(LogPD, Warning, TEXT("PDBoss: failed to spawn boss on wave=%d"), SurvivalWave);
 		}
 	}
 	bSurvivalWavePending = false;
@@ -1210,6 +1323,169 @@ float APDGameMode::GetComboTimeRemaining() const
 		return 0.f;
 	}
 	return FMath::Clamp(3.f - static_cast<float>(World->GetTimeSeconds() - ComboLastTime), 0.f, 3.f);
+}
+
+void APDGameMode::AddKillFeed(const FString& Text)
+{
+	FPDKillFeedEntry Entry;
+	Entry.Text = Text;
+	Entry.MatchTime = MatchElapsedSeconds;
+	KillFeed.Add(Entry);
+	if (KillFeed.Num() > 6)
+	{
+		KillFeed.RemoveAt(0, KillFeed.Num() - 6);
+	}
+	++KillFeedSerial;
+}
+
+FString APDGameMode::GetCampaignObjectiveText() const
+{
+	switch (CampaignMission)
+	{
+	case 1:
+	{
+		const int32 Progress = FMath::Clamp(PlayerKills - CampaignKillsStart, 0, PDCampaignKillsMission1);
+		return FString::Printf(TEXT("ELIMINATE %d BOTS (%d/%d)"), PDCampaignKillsMission1, Progress, PDCampaignKillsMission1);
+	}
+	case 2:
+	{
+		const int32 Progress = FMath::Clamp(MatchPropsDestroyed - CampaignPropsStart, 0, PDCampaignPropsMission2);
+		return FString::Printf(TEXT("DESTROY %d PROPS (%d/%d)"), PDCampaignPropsMission2, Progress, PDCampaignPropsMission2);
+	}
+	case 3:
+	{
+		const int32 Seconds = FMath::Clamp(FMath::FloorToInt(CampaignZoneSeconds), 0, FMath::FloorToInt(PDCampaignHoldSecondsMission3));
+		return FString::Printf(TEXT("HOLD THE ZONE %dS (%d/%d)"), FMath::FloorToInt(PDCampaignHoldSecondsMission3), Seconds, FMath::FloorToInt(PDCampaignHoldSecondsMission3));
+	}
+	case 4:
+	{
+		const int32 Progress = FMath::Clamp(PlayerKills - CampaignKillsStart, 0, PDCampaignKillsMission4);
+		return FString::Printf(TEXT("ELIMINATE %d BOTS (%d/%d)"), PDCampaignKillsMission4, Progress, PDCampaignKillsMission4);
+	}
+	case 5:
+		return TEXT("DEFEAT THE BOSS");
+	default:
+		return FString();
+	}
+}
+
+APDCharacter* APDGameMode::SpawnBossAtTransform(const FTransform& SpawnTransform)
+{
+	APDCharacter* Boss = SpawnBotAtTransform(SpawnTransform, PDBossArchetype, true);
+	if (Boss == nullptr)
+	{
+		return nullptr;
+	}
+	if (UPDHealthComponent* Health = Boss->FindComponentByClass<UPDHealthComponent>())
+	{
+		Health->MaxHealth *= PDBossHealthMultiplier;
+		Health->ResetHealth();
+	}
+	Boss->SetActorScale3D(FVector(PDBossBodyScale, PDBossBodyScale, PDBossBodyScale));
+	const int32 SlotIndex = BotSlots.AddDefaulted();
+	BotSlots[SlotIndex].Transform = SpawnTransform;
+	BotSlots[SlotIndex].Archetype = PDBossArchetype;
+	BotSlots[SlotIndex].bBoss = true;
+	BotSlots[SlotIndex].Pawn = Boss;
+	SpawnedBots.Add(Boss);
+	return Boss;
+}
+
+void APDGameMode::StartCampaignMission(int32 NewMission)
+{
+	CampaignMission = FMath::Clamp(NewMission, 1, CampaignMissionCount);
+	CampaignKillsStart = PlayerKills;
+	CampaignPropsStart = MatchPropsDestroyed;
+	CampaignZoneSeconds = 0.f;
+	CampaignAdvanceTimer = 0.f;
+	bCampaignMissionDone = false;
+	if (CampaignMission == 5)
+	{
+		bCampaignBossDefeated = false;
+		FVector PlayerLocation = FVector::ZeroVector;
+		if (const APDCharacter* PlayerChar = GetPlayerCharacter())
+		{
+			PlayerLocation = PlayerChar->GetActorLocation();
+		}
+		const FVector Fallback = PlayerLocation + FVector(BotSpawnRadius * 1.3f, 0.f, FMath::Max(0.f, BotSpawnZOffset));
+		const FTransform BossTransform = PickBotSpawnTransform(Fallback);
+		if (APDCharacter* Boss = SpawnBossAtTransform(BossTransform))
+		{
+			const UPDHealthComponent* BossHealth = Boss->FindComponentByClass<UPDHealthComponent>();
+			BossHealthPercent = 1.f;
+			ActiveBoss = Boss;
+			UE_LOG(LogPD, Log, TEXT("PDBoss: boss spawned campaign=1 mission=%d hp=%.0f"), CampaignMission, BossHealth ? BossHealth->GetMaxHealth() : 0.f);
+		}
+		else
+		{
+			UE_LOG(LogPD, Warning, TEXT("PDBoss: failed to spawn campaign boss on mission=%d"), CampaignMission);
+		}
+	}
+	UE_LOG(LogPD, Log, TEXT("PDCampaign: mission %d started (%s)."), CampaignMission, *GetCampaignObjectiveText());
+}
+
+void APDGameMode::UpdateCampaign(float DeltaSeconds)
+{
+	if (!IsCampaign() || MatchPhase != EPDMatchPhase::Playing || CampaignMission <= 0)
+	{
+		return;
+	}
+	if (bCampaignMissionDone)
+	{
+		CampaignAdvanceTimer += DeltaSeconds;
+		if (CampaignAdvanceTimer < PDCampaignAdvanceDelay)
+		{
+			return;
+		}
+		if (CampaignMission >= CampaignMissionCount)
+		{
+			UE_LOG(LogPD, Log, TEXT("PDCampaign: campaign complete"));
+			EndMatch();
+			return;
+		}
+		StartCampaignMission(CampaignMission + 1);
+		return;
+	}
+
+	bool bComplete = false;
+	switch (CampaignMission)
+	{
+	case 1:
+		bComplete = (PlayerKills - CampaignKillsStart) >= PDCampaignKillsMission1;
+		break;
+	case 2:
+		bComplete = (MatchPropsDestroyed - CampaignPropsStart) >= PDCampaignPropsMission2;
+		break;
+	case 3:
+	{
+		const UWorld* World = GetWorld();
+		const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+		const APDCharacter* PlayerChar = GetPlayerCharacter();
+		if (Pawn != nullptr && PlayerChar != nullptr && !PlayerChar->IsDead()
+			&& FVector::Dist2D(Pawn->GetActorLocation(), ZoneCenter) <= HoldZoneRadius)
+		{
+			CampaignZoneSeconds += DeltaSeconds;
+		}
+		bComplete = CampaignZoneSeconds >= PDCampaignHoldSecondsMission3;
+		break;
+	}
+	case 4:
+		bComplete = (PlayerKills - CampaignKillsStart) >= PDCampaignKillsMission4;
+		break;
+	case 5:
+		bComplete = bCampaignBossDefeated;
+		break;
+	default:
+		break;
+	}
+	if (bComplete)
+	{
+		bCampaignMissionDone = true;
+		CampaignAdvanceTimer = 0.f;
+		UE_LOG(LogPD, Log, TEXT("PDCampaign: mission %d complete."), CampaignMission);
+		PlayPlayerCue2D(EPDAudioCue::WaveClear);
+	}
 }
 
 void APDGameMode::AddScorePopup(int32 Points, const FVector& Location)
@@ -1403,7 +1679,7 @@ void APDGameMode::GetStatsLines(TArray<FString>& OutLines) const
 
 void APDGameMode::SetGameModeType(EPDGameModeType NewType)
 {
-	GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(static_cast<int32>(NewType), 0, 2));
+	GameModeType = static_cast<EPDGameModeType>(FMath::Clamp(static_cast<int32>(NewType), 0, 3));
 	if (GConfig)
 	{
 		GConfig->SetInt(PDGameSettingsSection, PDGameModeKey, static_cast<int32>(GameModeType), GGameUserSettingsIni);
@@ -2427,6 +2703,9 @@ void APDGameMode::EndMatch()
 	}
 	MatchPhase = EPDMatchPhase::Ended;
 	bSurvivalWavePending = false;
+	bBossWave = false;
+	BossHealthPercent = -1.f;
+	ActiveBoss = nullptr;
 	if (UWorld* World = GetWorld())
 	{
 		for (FPDBotSlot& Slot : BotSlots)
@@ -2548,6 +2827,19 @@ void APDGameMode::RestartMatch()
 	MatchDamageTaken = 0.f;
 	MatchPropsDestroyed = 0;
 	MatchVehiclesDestroyed = 0;
+	KillFeed.Reset();
+	KillFeedSerial = 0;
+	bWasPlayerDead = false;
+	CampaignMission = 0;
+	CampaignAdvanceTimer = 0.f;
+	bCampaignMissionDone = false;
+	CampaignKillsStart = 0;
+	CampaignPropsStart = 0;
+	CampaignZoneSeconds = 0.f;
+	bCampaignBossDefeated = false;
+	bBossWave = false;
+	BossHealthPercent = -1.f;
+	ActiveBoss = nullptr;
 	for (const TWeakObjectPtr<APDHealthPickup>& Pickup : ActivePickups)
 	{
 		if (APDHealthPickup* OldPickup = Pickup.Get())
@@ -2570,9 +2862,13 @@ void APDGameMode::RestartMatch()
 
 	SpawnVehicles();
 	SpawnTestBots();
-	if (IsHoldZone())
+	if (IsHoldZone() || IsCampaign())
 	{
 		PickZoneCenter();
+	}
+	if (IsCampaign())
+	{
+		StartCampaignMission(1);
 	}
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: match restarted bots=%d requested=%d mode=%s"), TestBotCount, RequestedBotCount, PDGameModeLogName(GameModeType));
 }
