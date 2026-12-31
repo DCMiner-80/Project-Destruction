@@ -53,6 +53,8 @@ namespace
 	// Hit particles start this far off the surface so the dust depth fade never cuts them at the wall.
 	constexpr float ImpactSpawnOffsetCm = 12.f;
 	constexpr float ImpactDustScale = 0.6f;
+	// Live GPU hit bursts (spark and dust components together); under heavy fire new hits skip particles.
+	constexpr int32 ImpactBurstCap = 48;
 
 	/** One-time cache for a Niagara system, loaded on first use. */
 	struct FParticleSystemCache
@@ -86,6 +88,12 @@ namespace
 		}
 		return Cache.System.Get();
 	}
+
+	// One cache per particle system, shared by every spawner.
+	FParticleSystemCache MOABBurstCache;
+	FParticleSystemCache MOABSmokeCache;
+	FParticleSystemCache ImpactSparkCache;
+	FParticleSystemCache ImpactDustCache;
 }
 
 UMaterialInterface* FPDFX::LoadAddMaterial()
@@ -174,7 +182,7 @@ void FPDFX::SpawnShellCasing(UWorld* World, const FVector& Location, const FVect
 	APDShellCasing::Acquire(World, Location, Velocity, Scaled);
 }
 
-void FPDFX::SpawnImpact(UWorld* World, const FVector& Location, const FVector& Normal, const FLinearColor& SparkColor, float Scale, bool bSpawnDecal)
+void FPDFX::SpawnImpact(UWorld* World, const FVector& Location, const FVector& Normal, const FLinearColor& SparkColor, float Scale, bool bSpawnDecal, EPDHitSurface Surface, const FVector& TravelDirection)
 {
 	if (!World)
 	{
@@ -185,11 +193,11 @@ void FPDFX::SpawnImpact(UWorld* World, const FVector& Location, const FVector& N
 	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	if (APDImpactFX* FX = World->SpawnActor<APDImpactFX>(APDImpactFX::StaticClass(), Location, FRotator::ZeroRotator, SpawnParams))
 	{
-		FX->SetupImpact(Normal, SparkColor, Scale);
+		FX->SetupImpact(Normal, SparkColor, Scale, Surface == EPDHitSurface::Metal);
 	}
 
-	// GPU spark burst thrown out of the surface along the hit normal.
-	SpawnImpactParticles(World, Location, N, Scale);
+	// GPU spark burst and dust puffs thrown out of the surface along the hit normal.
+	SpawnImpactParticles(World, Location, N, Scale, Surface, TravelDirection);
 
 	if (bSpawnDecal)
 	{
@@ -258,8 +266,7 @@ void FPDFX::SpawnMOABParticles(UWorld* World, const FVector& Location, float Rad
 	{
 		return;
 	}
-	static FParticleSystemCache BurstCache;
-	UNiagaraSystem* Loaded = LoadParticleSystem(BurstCache, MOABParticlesPath, TEXT("MOAB particles"));
+	UNiagaraSystem* Loaded = LoadParticleSystem(MOABBurstCache, MOABParticlesPath, TEXT("MOAB particles"));
 	if (Loaded == nullptr)
 	{
 		return;
@@ -270,8 +277,7 @@ void FPDFX::SpawnMOABParticles(UWorld* World, const FVector& Location, float Rad
 	UE_LOG(LogPD, Log, TEXT("PDFX: MOAB GPU particles spawned at (%.0f,%.0f,%.0f) radius=%.0f scale=%.2f%s"), Location.X, Location.Y, Location.Z, Radius, FinalScale, Component ? TEXT("") : TEXT(" (null component)"));
 
 	// Lingering smoke cloud: three offset layers of the radial smoke burst, spread over the blast area.
-	static FParticleSystemCache SmokeCache;
-	if (UNiagaraSystem* Smoke = LoadParticleSystem(SmokeCache, MOABSmokePath, TEXT("MOAB smoke particles")))
+	if (UNiagaraSystem* Smoke = LoadParticleSystem(MOABSmokeCache, MOABSmokePath, TEXT("MOAB smoke particles")))
 	{
 		const float BaseSmokeScale = FMath::Clamp(Radius / 330.f, 2.f, 9.f);
 		for (int32 Index = 0; Index < 3; ++Index)
@@ -282,9 +288,38 @@ void FPDFX::SpawnMOABParticles(UWorld* World, const FVector& Location, float Rad
 		}
 		UE_LOG(LogPD, Log, TEXT("PDFX: MOAB smoke GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f"), Location.X, Location.Y, Location.Z, BaseSmokeScale);
 	}
+
+	// Ground dust ring: six dust bursts in a wide ring on the ground around the blast.
+	if (UNiagaraSystem* Dust = LoadParticleSystem(ImpactDustCache, ImpactSmokePath, TEXT("impact dust particles")))
+	{
+		const int32 Puffs = 6;
+		for (int32 Index = 0; Index < Puffs; ++Index)
+		{
+			const float Angle = (2.f * PI * Index) / Puffs + FMath::FRandRange(-0.2f, 0.2f);
+			const float RingRadius = Radius * 0.45f * FMath::FRandRange(0.75f, 1.05f);
+			const FVector GroundOffset(FMath::Cos(Angle) * RingRadius, FMath::Sin(Angle) * RingRadius, 20.f);
+			const FRotator DustRotation(0.f, FMath::FRandRange(0.f, 360.f), 0.f);
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, Location + GroundOffset, DustRotation, FVector(FMath::Clamp(Radius / 300.f, 1.f, 8.f)), true, true, ENCPoolMethod::AutoRelease, true);
+		}
+		UE_LOG(LogPD, Log, TEXT("PDFX: MOAB dust ring spawned at (%.0f,%.0f,%.0f) puffs=%d"), Location.X, Location.Y, Location.Z, Puffs);
+	}
 }
 
-void FPDFX::SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale)
+void FPDFX::SpawnDustBurst(UWorld* World, const FVector& Location, const FVector& Normal, float Scale)
+{
+	if (!World)
+	{
+		return;
+	}
+	const FVector N = Normal.IsNearlyZero() ? FVector::UpVector : Normal.GetSafeNormal();
+	if (UNiagaraSystem* Dust = LoadParticleSystem(ImpactDustCache, ImpactSmokePath, TEXT("impact dust particles")))
+	{
+		const FRotator Rotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+		UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, Location + N * ImpactSpawnOffsetCm, Rotation, FVector(FMath::Clamp(Scale, 0.3f, 8.f)), true, true, ENCPoolMethod::AutoRelease, true);
+	}
+}
+
+void FPDFX::SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale, EPDHitSurface Surface, const FVector& TravelDirection)
 {
 	if (!World)
 	{
@@ -292,23 +327,75 @@ void FPDFX::SpawnImpactParticles(UWorld* World, const FVector& Location, const F
 	}
 	const FVector N = Normal.IsNearlyZero() ? FVector::UpVector : Normal.GetSafeNormal();
 	const float BaseScale = FMath::Clamp(Scale, 0.3f, 3.f);
-	const FRotator Rotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
 	const FVector SpawnLocation = Location + N * ImpactSpawnOffsetCm;
 
-	// Spark burst thrown out of the surface along the hit normal.
-	static FParticleSystemCache SparkCache;
-	if (UNiagaraSystem* Spark = LoadParticleSystem(SparkCache, ImpactParticlesPath, TEXT("impact particles")))
+	// Surface mix: metal throws more sparks and less dust, wood throws few sparks and much dust.
+	float SparkMul = 1.f;
+	float DustMul = 1.f;
+	if (Surface == EPDHitSurface::Metal)
 	{
-		UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Spark, SpawnLocation, Rotation, FVector(BaseScale), true, true, ENCPoolMethod::AutoRelease, true);
-		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, BaseScale, Component ? TEXT("") : TEXT(" (null component)"));
+		SparkMul = 1.25f;
+		DustMul = 0.7f;
+	}
+	else if (Surface == EPDHitSurface::Wood)
+	{
+		SparkMul = 0.3f;
+		DustMul = 1.3f;
 	}
 
-	// Soft dust puffs: a smaller burst with the dust material.
-	static FParticleSystemCache DustCache;
-	if (UNiagaraSystem* Dust = LoadParticleSystem(DustCache, ImpactSmokePath, TEXT("impact dust particles")))
+	// Live burst cap: under heavy fire new hits skip GPU particles (decal, sound and mesh FX still play).
+	// Pooled (auto-release) components stay valid after they finish, so an entry is live only while active.
+	static TArray<TWeakObjectPtr<UNiagaraComponent>> LiveBursts;
+	for (int32 Index = LiveBursts.Num() - 1; Index >= 0; --Index)
 	{
-		const float DustScale = BaseScale * ImpactDustScale;
-		UNiagaraComponent* DustComponent = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, SpawnLocation, Rotation, FVector(DustScale), true, true, ENCPoolMethod::AutoRelease, true);
+		const UNiagaraComponent* Live = LiveBursts[Index].Get();
+		if (Live == nullptr || !Live->IsActive())
+		{
+			LiveBursts.RemoveAtSwap(Index);
+		}
+	}
+	if (LiveBursts.Num() + 2 > ImpactBurstCap)
+	{
+		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact burst cap reached (%d live), skipping GPU hit particles"), LiveBursts.Num());
+		return;
+	}
+
+	// Spark burst: a grazing hit on metal throws sparks along the surface (reflected travel direction).
+	FVector SparkAxis = N;
+	bool bGrazing = false;
+	if (Surface == EPDHitSurface::Metal && !TravelDirection.IsNearlyZero())
+	{
+		const FVector Travel = TravelDirection.GetSafeNormal();
+		if (FVector::DotProduct(Travel, -N) < 0.6f)
+		{
+			const FVector Reflected = (Travel - 2.f * FVector::DotProduct(Travel, N) * N).GetSafeNormal();
+			SparkAxis = (N * 0.45f + Reflected * 0.9f).GetSafeNormal();
+			bGrazing = true;
+		}
+	}
+	const FRotator SparkRotation(SparkAxis.Rotation().Pitch, SparkAxis.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+
+	if (UNiagaraSystem* Spark = LoadParticleSystem(ImpactSparkCache, ImpactParticlesPath, TEXT("impact particles")))
+	{
+		const float SparkScale = BaseScale * SparkMul * (bGrazing ? 1.15f : 1.f);
+		UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Spark, SpawnLocation, SparkRotation, FVector(SparkScale), true, true, ENCPoolMethod::AutoRelease, true);
+		if (Component)
+		{
+			LiveBursts.Add(Component);
+		}
+		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, SparkScale, Component ? TEXT("") : TEXT(" (null component)"));
+	}
+
+	// Soft dust puffs: a smaller burst with the dust material, thrown straight out of the surface.
+	const FRotator DustRotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+	if (UNiagaraSystem* Dust = LoadParticleSystem(ImpactDustCache, ImpactSmokePath, TEXT("impact dust particles")))
+	{
+		const float DustScale = BaseScale * ImpactDustScale * DustMul;
+		UNiagaraComponent* DustComponent = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, SpawnLocation, DustRotation, FVector(DustScale), true, true, ENCPoolMethod::AutoRelease, true);
+		if (DustComponent)
+		{
+			LiveBursts.Add(DustComponent);
+		}
 		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact dust GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, DustScale, DustComponent ? TEXT("") : TEXT(" (null component)"));
 	}
 }

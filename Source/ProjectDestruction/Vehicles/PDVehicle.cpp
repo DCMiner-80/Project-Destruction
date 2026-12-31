@@ -920,6 +920,8 @@ void APDVehicle::Tick(float DeltaSeconds)
 			}
 			else if (ImpactSpeed > PDVehicleCrashSpeed && !bTestInput)
 			{
+				// Crash dust puff on the wall or car that was hit, bigger for faster crashes.
+				FPDFX::SpawnDustBurst(World, Hit.ImpactPoint, Hit.ImpactNormal, FMath::Clamp(ImpactSpeed / 900.f, 1.f, 4.f));
 				HandleCrash(ImpactSpeed * 0.05f, Hit.GetActor());
 			}
 			CurrentSpeed = 0.f;

@@ -7,6 +7,14 @@ class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class UWorld;
 
+/** Surface kind of a bullet hit: chooses the spark and dust mix. */
+enum class EPDHitSurface : uint8
+{
+	Concrete,
+	Metal,
+	Wood
+};
+
 /** Spawn-time parameters for one ejected shell casing. */
 struct FPDCasingParams
 {
@@ -33,8 +41,8 @@ namespace FPDFX
 	/** Ejects one physical shell casing with an initial velocity in cm/s. */
 	void SpawnShellCasing(UWorld* World, const FVector& Location, const FVector& Velocity, const FPDCasingParams& Params);
 
-	/** Bullet impact at Location (Normal = surface normal): sparks, dust puffs and a bullet-hole decal. */
-	void SpawnImpact(UWorld* World, const FVector& Location, const FVector& Normal, const FLinearColor& SparkColor, float Scale = 1.f, bool bSpawnDecal = true);
+	/** Bullet impact at Location (Normal = surface normal): sparks, dust puffs and a bullet-hole decal. Surface picks the spark/dust mix, TravelDirection makes grazing metal sparks skip along the surface. */
+	void SpawnImpact(UWorld* World, const FVector& Location, const FVector& Normal, const FLinearColor& SparkColor, float Scale = 1.f, bool bSpawnDecal = true, EPDHitSurface Surface = EPDHitSurface::Concrete, const FVector& TravelDirection = FVector::ZeroVector);
 
 	/** Explosion visual scaled by Radius (cm): fireball, sparks, smoke column, flash light, debris for large blasts. */
 	void SpawnExplosion(UWorld* World, const FVector& Location, float Radius, const FLinearColor& Color = FLinearColor(1.f, 0.55f, 0.16f, 1.f));
@@ -43,7 +51,10 @@ namespace FPDFX
 	void SpawnMOABParticles(UWorld* World, const FVector& Location, float Radius);
 
 	/** GPU (Niagara) spark burst and dust puffs for a bullet hit at Location, thrown out along Normal. Scale 1 = rifle hit. */
-	void SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale = 1.f);
+	void SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale = 1.f, EPDHitSurface Surface = EPDHitSurface::Concrete, const FVector& TravelDirection = FVector::ZeroVector);
+
+	/** GPU (Niagara) dust puffs only (no sparks): car crashes, blast dust rings. Scale 1 = hit dust size, up to 8. */
+	void SpawnDustBurst(UWorld* World, const FVector& Location, const FVector& Normal, float Scale = 1.f);
 
 	/** Dark scorch decal on a surface. Radius is the decal half-size in cm. */
 	void SpawnScorch(UWorld* World, const FVector& Location, const FVector& Normal, float Radius);

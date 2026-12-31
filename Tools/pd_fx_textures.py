@@ -169,12 +169,12 @@ def make_particle_smoke():
 
     edge = 0.80 + 0.06 * np.sin(ang * 3.0 + 0.9) + 0.04 * np.sin(ang * 5.0 - 0.4) + 0.26 * (n1 - 0.5)
     fall = smooth_clamp((edge - r) / np.maximum(edge, 0.3))
-    alpha = np.power(fall, 1.25) * (0.62 + 0.38 * n2)
+    alpha = np.power(fall, 1.4) * (0.58 + 0.42 * n2)
     alpha *= smooth_clamp((1.0 - r) / 0.10)
 
     # Lighter grey in the middle of each puff, darker sooty rim, so overlapping puffs read as volume.
     core = smooth_clamp(1.0 - r / 0.9)
-    shade = 0.30 + 0.34 * core + 0.14 * (n1 - 0.5) + 0.09 * (n2 - 0.5)
+    shade = 0.50 + 0.30 * core + 0.14 * (n1 - 0.5) + 0.09 * (n2 - 0.5)
     rgb = np.stack([shade * 1.03, shade * 1.00, shade * 0.95], axis=-1)
 
     rgba = np.concatenate([smooth_clamp(rgb), smooth_clamp(alpha)[..., None]], axis=-1)

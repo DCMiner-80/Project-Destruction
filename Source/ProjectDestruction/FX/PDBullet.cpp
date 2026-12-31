@@ -16,6 +16,7 @@
 #include "Movement/PDCharacter.h"
 #include "PDGameMode.h"
 #include "ProjectDestruction.h"
+#include "Vehicles/PDVehicle.h"
 #include "Weapons/PDWeaponComponent.h"
 
 namespace
@@ -86,7 +87,9 @@ void APDBullet::InitializeBullet(const FPDBulletParams& InParams, const FVector&
 		}
 		const float S = FMath::Clamp(Params.TracerScale, 0.2f, 6.f);
 		const float Thickness = FMath::Max(2.2f, 4.2f * S);
-		const float Length = FMath::Max(45.f, 210.f * S);
+		// Faster rounds draw a longer streak (pistol ~0.8x, rifle ~1.5x, sniper ~1.8x of the base length).
+		const float SpeedFactor = FMath::Clamp(SafeSpeed / 30000.f, 0.7f, 1.8f);
+		const float Length = FMath::Max(45.f, 210.f * S * SpeedFactor);
 		TracerComp->SetRelativeScale3D(FVector(Length / 100.f, Thickness / 100.f, Thickness / 100.f));
 		TracerComp->SetRelativeLocation(FVector(-Length * 0.35f, 0.f, 0.f));
 		if (UMaterialInstanceDynamic* MID = FPDFX::MakeFXMID(this, true, Params.TracerColor, 14.f, 1.f))
@@ -203,8 +206,28 @@ void APDBullet::HandleHit(const FHitResult& Hit)
 		UE_LOG(LogPD, Verbose, TEXT("PDBullet: %s bullet ignored friendly pawn %s."), *GetNameSafe(ShooterPawn), *HitPawn->GetName());
 	}
 
-	const float ImpactScale = Params.bShotgunPellet ? 0.6f : 1.f;
-	FPDFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, bPawnTarget ? FLinearColor(0.75f, 0.06f, 0.04f, 1.f) : Params.ImpactColor, ImpactScale, !bPawnTarget);
+	const float ImpactScale = Params.ImpactScale;
+	// Surface kind: vehicles give metal sparks, small destructible props give wood dust, everything else concrete.
+	EPDHitSurface Surface = EPDHitSurface::Concrete;
+	if (!bPawnTarget && IsValid(HitActor))
+	{
+		if (HitActor->IsA(APDVehicle::StaticClass()))
+		{
+			Surface = EPDHitSurface::Metal;
+		}
+		else if (HitActor->ActorHasTag(FName(TEXT("PDDestructible"))))
+		{
+			// Only small props are wood: big destructible buildings and structures stay concrete.
+			FVector PropOrigin = FVector::ZeroVector;
+			FVector PropExtent = FVector::ZeroVector;
+			HitActor->GetActorBounds(false, PropOrigin, PropExtent);
+			if (PropExtent.Size() <= PropGunfireMaxExtent)
+			{
+				Surface = EPDHitSurface::Wood;
+			}
+		}
+	}
+	FPDFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, bPawnTarget ? FLinearColor(0.75f, 0.06f, 0.04f, 1.f) : Params.ImpactColor, ImpactScale, !bPawnTarget, Surface, TravelDirection);
 	// Impact sound through the shooter's audio manager: body hit or wall hit.
 	if (const APDCharacter* ShooterChar = Cast<APDCharacter>(Shooter.Get()))
 	{

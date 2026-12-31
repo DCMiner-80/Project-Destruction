@@ -54,6 +54,9 @@ protected:
 
 	void AddFXPart(UStaticMesh* Mesh, const FVector& RelLocation, const FRotator& RelRotation, const FVector& SizeCm, const FLinearColor& Color, int32 MatMode, float Brightness, float Opacity, float Roughness, float LifeSeconds, float StartMul, float EndMul, float DelaySeconds, const FVector& VelocityCm, float GravityAccel, const FVector& AngularDegPerSec, bool bFade);
 
+	/** Adds one point light that starts at Intensity and fades to zero over LightSeconds (handled in Tick). */
+	void AddFlashLight(const FVector& RelLocation, float Intensity, float AttenuationRadius, float LightSeconds, const FLinearColor& Color);
+
 	UStaticMesh* GetCube();
 	UStaticMesh* GetSphere();
 	UStaticMesh* GetCylinder();
@@ -79,6 +82,11 @@ protected:
 	TArray<FPartData> PartData;
 	FRandomStream Rand;
 
+	UPROPERTY()
+	TObjectPtr<UPointLightComponent> FlashLight;
+
+	float LightStartIntensity = 0.f;
+	float LightLife = 0.5f;
 	float Age = 0.f;
 	float Life = 1.f;
 };
@@ -102,7 +110,8 @@ class PROJECTDESTRUCTION_API APDImpactFX : public APDTransientFX
 
 public:
 	APDImpactFX();
-	void SetupImpact(const FVector& Normal, const FLinearColor& SparkColor, float Scale);
+	/** bMetalFlash adds a very short warm flash light (metal hits only). */
+	void SetupImpact(const FVector& Normal, const FLinearColor& SparkColor, float Scale, bool bMetalFlash = false);
 };
 
 /** Fireball, sparks, smoke column, expanding dust ring, debris and a fading flash light. */
@@ -114,13 +123,4 @@ class PROJECTDESTRUCTION_API APDExplosionFX : public APDTransientFX
 public:
 	APDExplosionFX();
 	void SetupExplosion(float Radius, const FLinearColor& Color);
-
-	virtual void Tick(float DeltaSeconds) override;
-
-private:
-	UPROPERTY()
-	TObjectPtr<UPointLightComponent> FlashLight;
-
-	float LightStartIntensity = 0.f;
-	float LightLife = 0.55f;
 };

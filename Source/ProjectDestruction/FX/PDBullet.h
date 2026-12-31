@@ -37,9 +37,11 @@ struct FPDBulletParams
 	/** Tracer length / thickness multiplier. */
 	float TracerScale = 1.f;
 
+	/** Hit effect size multiplier (sparks and dust). 1 = standard rifle hit. */
+	float ImpactScale = 1.f;
+
 	FLinearColor TracerColor = FLinearColor(1.f, 0.72f, 0.30f, 1.f);
 	FLinearColor ImpactColor = FLinearColor(1.f, 0.65f, 0.25f, 1.f);
-	bool bShotgunPellet = false;
 };
 
 /**

@@ -568,9 +568,9 @@ void UPDWeaponComponent::SpawnBulletShot(const FPDWeaponConfig& Cfg, const FVect
 	Params.MaxRange = Cfg.MaxRange;
 	Params.GravityScale = Cfg.BulletGravity;
 	Params.TracerScale = Cfg.TracerScale * (bPellet ? 0.75f : 1.f);
+	Params.ImpactScale = Cfg.TracerScale * (bPellet ? 0.6f : 1.f);
 	Params.TracerColor = FLinearColor(1.f, 0.72f, 0.30f, 1.f);
 	Params.ImpactColor = Cfg.ExplosionRadius > 0.f ? FLinearColor(1.f, 0.55f, 0.18f, 1.f) : FLinearColor(1.f, 0.62f, 0.25f, 1.f);
-	Params.bShotgunPellet = bPellet;
 	Bullet->InitializeBullet(Params, Direction, GetOwner(), GetOwnerController(), this);
 }
 

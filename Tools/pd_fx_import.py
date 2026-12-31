@@ -305,9 +305,9 @@ def main():
     # Niagara sprite materials: big fire and smoke puffs for the MOAB blast, hot streak sparks and small
     # dust puffs for bullet hits. Grow = sprite enlargement in cm (see build_particle_material).
     build_particle_material('M_PD_Particle_Fire_Burst', tex.get('T_FX_ParticleFire'), True, 5.0, 1.0, 0.0, grow=300.0)
-    build_particle_material('M_PD_Particle_Smoke_Burst', tex.get('T_FX_ParticleSmoke'), False, 1.0, 0.75, 90.0, grow=360.0)
+    build_particle_material('M_PD_Particle_Smoke_Burst', tex.get('T_FX_ParticleSmoke'), False, 0.85, 0.75, 90.0, grow=360.0)
     build_particle_material('M_PD_Particle_Spark_Hit', tex.get('T_FX_ParticleSpark'), True, 14.0, 1.0, 0.0, grow=20.0)
-    build_particle_material('M_PD_Particle_Dust_Hit', tex.get('T_FX_ParticleSmoke'), False, 2.0, 0.68, 12.0, grow=42.0)
+    build_particle_material('M_PD_Particle_Dust_Hit', tex.get('T_FX_ParticleSmoke'), False, 1.2, 0.70, 12.0, grow=42.0)
     want = ['M_PD_FX_Add', 'M_PD_FX_Trans', 'M_PD_Decal_Hole', 'M_PD_Decal_Scorch',
             'M_PD_Particle_Fire_Burst', 'M_PD_Particle_Smoke_Burst',
             'M_PD_Particle_Spark_Hit', 'M_PD_Particle_Dust_Hit']

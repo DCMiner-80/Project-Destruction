@@ -115,10 +115,41 @@ void APDTransientFX::AddFXPart(UStaticMesh* Mesh, const FVector& RelLocation, co
 	PartData.Add(Data);
 }
 
+void APDTransientFX::AddFlashLight(const FVector& RelLocation, float Intensity, float AttenuationRadius, float LightSeconds, const FLinearColor& Color)
+{
+	LightStartIntensity = Intensity;
+	LightLife = FMath::Max(0.03f, LightSeconds);
+	FlashLight = NewObject<UPointLightComponent>(this, NAME_None, RF_Transient);
+	if (FlashLight)
+	{
+		FlashLight->SetMobility(EComponentMobility::Movable);
+		FlashLight->SetupAttachment(Root);
+		FlashLight->RegisterComponent();
+		FlashLight->SetRelativeLocation(RelLocation);
+		FlashLight->SetIntensity(LightStartIntensity);
+		FlashLight->SetAttenuationRadius(AttenuationRadius);
+		FlashLight->SetLightColor(Color);
+		FlashLight->SetCastShadows(false);
+	}
+}
+
 void APDTransientFX::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	Age += DeltaSeconds;
+
+	if (FlashLight && FlashLight->IsVisible())
+	{
+		const float LightT = Age / LightLife;
+		if (LightT >= 1.f)
+		{
+			FlashLight->SetVisibility(false);
+		}
+		else
+		{
+			FlashLight->SetIntensity(LightStartIntensity * (1.f - LightT));
+		}
+	}
 
 	for (FPartData& Part : PartData)
 	{
@@ -204,7 +235,7 @@ APDImpactFX::APDImpactFX()
 	Rand.Initialize(9182);
 }
 
-void APDImpactFX::SetupImpact(const FVector& Normal, const FLinearColor& SparkColor, float Scale)
+void APDImpactFX::SetupImpact(const FVector& Normal, const FLinearColor& SparkColor, float Scale, bool bMetalFlash)
 {
 	const float S = FMath::Clamp(Scale, 0.3f, 3.f);
 	const FVector N = Normal.GetSafeNormal();
@@ -231,6 +262,12 @@ void APDImpactFX::SetupImpact(const FVector& Normal, const FLinearColor& SparkCo
 		MaxLife = FMath::Max(MaxLife, PuffLife);
 	}
 
+	// Metal hits get a short warm flash light so the sparks read on dark maps.
+	if (bMetalFlash)
+	{
+		AddFlashLight(N * 8.f, 900.f * S * S, 260.f, 0.07f, FLinearColor(1.f, 0.72f, 0.4f));
+	}
+
 	Life = MaxLife + 0.05f;
 	SetLifeSpan(Life + 1.f);
 }
@@ -248,20 +285,7 @@ void APDExplosionFX::SetupExplosion(float Radius, const FLinearColor& Color)
 	float MaxLife = 0.f;
 
 	// Fading flash light.
-	LightStartIntensity = 35000.f * S * S;
-	LightLife = 0.55f;
-	FlashLight = NewObject<UPointLightComponent>(this, NAME_None, RF_Transient);
-	if (FlashLight)
-	{
-		FlashLight->SetMobility(EComponentMobility::Movable);
-		FlashLight->SetupAttachment(Root);
-		FlashLight->RegisterComponent();
-		FlashLight->SetRelativeLocation(FVector(0.f, 0.f, Radius * 0.14f));
-		FlashLight->SetIntensity(LightStartIntensity);
-		FlashLight->SetAttenuationRadius(FMath::Max(1200.f, Radius * 3.5f));
-		FlashLight->SetLightColor(FLinearColor(1.f, 0.62f, 0.3f));
-		FlashLight->SetCastShadows(false);
-	}
+	AddFlashLight(FVector(0.f, 0.f, Radius * 0.14f), 35000.f * S * S, FMath::Max(1200.f, Radius * 3.5f), 0.55f, FLinearColor(1.f, 0.62f, 0.3f));
 
 	// White-hot flash core: big, very bright, short lived.
 	AddFXPart(GetSphere(), FVector(0.f, 0.f, Radius * 0.10f), FRotator::ZeroRotator, FVector(Radius * 0.62f), FLinearColor(1.f, 0.95f, 0.78f, 1.f), MatAdditive, 26.f, 1.f, 0.3f, 0.46f, 0.3f, 1.3f, 0.f, FVector::ZeroVector, 0.f, FVector::ZeroVector, true);
@@ -316,21 +340,4 @@ void APDExplosionFX::SetupExplosion(float Radius, const FLinearColor& Color)
 
 	Life = MaxLife + 0.1f;
 	SetLifeSpan(Life + 1.f);
-}
-
-void APDExplosionFX::Tick(float DeltaSeconds)
-{
-	if (FlashLight && FlashLight->IsVisible())
-	{
-		const float LightT = Age / FMath::Max(0.05f, LightLife);
-		if (LightT >= 1.f)
-		{
-			FlashLight->SetVisibility(false);
-		}
-		else
-		{
-			FlashLight->SetIntensity(LightStartIntensity * (1.f - LightT));
-		}
-	}
-	Super::Tick(DeltaSeconds);
 }
