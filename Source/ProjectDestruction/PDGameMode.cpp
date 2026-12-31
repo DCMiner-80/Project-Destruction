@@ -12,6 +12,7 @@
 #include "PDCoreTypes.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "FX/PDPostProcess.h"
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
@@ -70,6 +71,11 @@ namespace
 
 	// Night background loop asset (Tools/pd_audio.py -> SW_AmbientNight, looping SoundWave).
 	const TCHAR* const PDAmbientNightAsset = TEXT("/Game/PD/Audio/SW_AmbientNight.SW_AmbientNight");
+
+	// Open-air noise loop asset played on every map (Tools/pd_audio.py -> SW_AmbientAir, looping SoundWave).
+	const TCHAR* const PDAmbientAirAsset = TEXT("/Game/PD/Audio/SW_AmbientAir.SW_AmbientAir");
+	constexpr float PDAmbientAirVolume = 0.22f;
+	constexpr float PDAmbientNightVolume = 0.35f;
 
 	/** Mode name for logs. */
 	const TCHAR* PDGameModeLogName(EPDGameModeType Type)
@@ -327,7 +333,9 @@ void APDGameMode::StartPlay()
 	{
 		PickZoneCenter();
 	}
+	StartAmbientNoise();
 	StartNightAmbient();
+	FPDPostProcess::ApplyToWorld(GetWorld());
 	if (bDeveloperMode)
 	{
 		ApplyDeveloperModeToPlayer();
@@ -2224,6 +2232,23 @@ void APDGameMode::PickZoneCenter()
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: hold zone at (%.0f,%.0f,%.0f) radius %.0f."), ZoneCenter.X, ZoneCenter.Y, ZoneCenter.Z, HoldZoneRadius);
 }
 
+void APDGameMode::StartAmbientNoise()
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || AmbientAirAudio != nullptr)
+	{
+		return;
+	}
+	USoundBase* Wave = LoadObject<USoundBase>(nullptr, PDAmbientAirAsset);
+	if (Wave == nullptr)
+	{
+		UE_LOG(LogPD, Warning, TEXT("PDGameMode: ambient noise wave missing: %s"), PDAmbientAirAsset);
+		return;
+	}
+	AmbientAirAudio = UGameplayStatics::SpawnSound2D(World, Wave, PDAmbientAirVolume, 1.f, 0.f, nullptr, false, false);
+	UE_LOG(LogPD, Log, TEXT("PDGameMode: ambient noise started on %s."), *World->GetMapName());
+}
+
 void APDGameMode::StartNightAmbient()
 {
 	UWorld* World = GetWorld();
@@ -2242,7 +2267,7 @@ void APDGameMode::StartNightAmbient()
 		UE_LOG(LogPD, Warning, TEXT("PDGameMode: ambient night wave missing: %s"), PDAmbientNightAsset);
 		return;
 	}
-	AmbientAudio = UGameplayStatics::SpawnSound2D(World, Wave, 0.35f, 1.f, 0.f, nullptr, false, false);
+	AmbientAudio = UGameplayStatics::SpawnSound2D(World, Wave, PDAmbientNightVolume, 1.f, 0.f, nullptr, false, false);
 	UE_LOG(LogPD, Log, TEXT("PDGameMode: night ambient started on %s."), *MapName);
 }
 

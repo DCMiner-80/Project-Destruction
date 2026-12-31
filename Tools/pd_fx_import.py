@@ -46,7 +46,7 @@ EAL = unreal.EditorAssetLibrary
 
 
 def import_textures():
-    names = ['T_FX_BulletHole', 'T_FX_Scorch']
+    names = ['T_FX_BulletHole', 'T_FX_Scorch', 'T_FX_ParticleFire', 'T_FX_ParticleSmoke', 'T_FX_ParticleSpark']
     tasks = []
     for name in names:
         fn = os.path.join(SRC_DIR, name + '.png')
@@ -221,6 +221,80 @@ def build_decal_material(name, tex, tint):
     return mat
 
 
+def build_particle_material(name, tex, additive, brightness, opacity, fade_distance, grow=0.0):
+    """Niagara sprite material. The texture carries the colour; the engine template particle colour is
+    plain white, so only its alpha is used for the life fade.
+    Emissive = texture RGB * Brightness; Opacity = texture alpha * particle alpha (times Opacity and through
+    DepthFade for translucent smoke only). Additive for fire and sparks, translucent for smoke and dust.
+    The burst templates use tiny sprites (20-40 cm) and the sprite size does not follow the component scale,
+    so the quads are enlarged through a World Position Offset graph built by UPDFXEditorLibrary::SetParticleMaterialGrow."""
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    path = MAT_PATH + '/' + name
+    delete_if_exists(path)
+    mat = tools.create_asset(name, MAT_PATH, unreal.Material, unreal.MaterialFactoryNew())
+    if mat is None:
+        log('MAT CREATE FAILED', name)
+        return None
+    try:
+        mat.set_editor_property('shading_model', unreal.MaterialShadingModel.MSM_UNLIT)
+        mat.set_editor_property('blend_mode', unreal.BlendMode.BLEND_ADDITIVE if additive else unreal.BlendMode.BLEND_TRANSLUCENT)
+        mat.set_editor_property('two_sided', True)
+    except Exception as e:
+        log('PARTICLE MAT prop ERR', name, e)
+    try:
+        mat.set_editor_property('used_with_niagara_sprites', True)
+    except Exception as e:
+        log('PARTICLE MAT niagara sprite flag ERR', name, e)
+    g = Graph(mat)
+    ts = g.node(unreal.MaterialExpressionTextureSample)
+    if tex is not None:
+        try:
+            ts.set_editor_property('texture', tex)
+        except Exception as e:
+            log('particle tex ERR', name, e)
+    pc = g.node(unreal.MaterialExpressionParticleColor)
+    bright = g.node(unreal.MaterialExpressionScalarParameter, parameter_name='Brightness', default_value=brightness)
+    # Emissive: texture RGB * Brightness (the texture holds the colour ramp).
+    mul_em = g.node(unreal.MaterialExpressionMultiply)
+    g.link(ts, mul_em, out_names=('RGB',), prefer='A')
+    g.link(bright, mul_em, prefer='B')
+    ok_em = MEL.connect_material_property(mul_em, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    # Opacity: texture alpha * particle alpha.
+    mul_a1 = g.node(unreal.MaterialExpressionMultiply)
+    g.link(ts, mul_a1, out_names=('A',), prefer='A')
+    g.link(pc, mul_a1, out_names=('A', 'A', 'RGBA'), prefer='B')
+    opacity_node = mul_a1
+    if not additive:
+        # Translucent smoke: scale by Opacity and fade into walls with DepthFade (soft particles).
+        opac = g.node(unreal.MaterialExpressionScalarParameter, parameter_name='Opacity', default_value=opacity)
+        mul_a2 = g.node(unreal.MaterialExpressionMultiply)
+        g.link(mul_a1, mul_a2, prefer='A')
+        g.link(opac, mul_a2, prefer='B')
+        depth = g.node(unreal.MaterialExpressionDepthFade)
+        for k, v in (('fade_distance_default', fade_distance), ('opacity_default', 1.0)):
+            try:
+                depth.set_editor_property(k, v)
+            except Exception as e:
+                log('depthfade prop ERR', name, k, e)
+        g.link(mul_a2, depth, prefer='Opacity')
+        opacity_node = depth
+    ok_op = MEL.connect_material_property(opacity_node, '', unreal.MaterialProperty.MP_OPACITY)
+    if not ok_em:
+        log('CONNECT FAIL particle emissive', name)
+    if not ok_op:
+        log('CONNECT FAIL particle opacity', name)
+    if grow > 0.0:
+        if not unreal.PDFXEditorLibrary.set_particle_material_grow(mat, grow):
+            log('CONNECT FAIL particle wpo', name)
+    try:
+        MEL.recompile_material(mat)
+    except Exception as e:
+        log('recompile ERR', name, e)
+    EAL.save_asset(path)
+    log('PARTICLE MAT', name, 'OK' if EAL.does_asset_exist(path) else 'MISSING', 'expr=', MEL.get_num_material_expressions(mat))
+    return mat
+
+
 def main():
     EAL.make_directory(MAT_PATH)
     tex = import_textures()
@@ -228,10 +302,18 @@ def main():
     build_fx_material('M_PD_FX_Trans', False, (0.40, 0.38, 0.35))
     build_decal_material('M_PD_Decal_Hole', tex.get('T_FX_BulletHole'), (1.0, 1.0, 1.0))
     build_decal_material('M_PD_Decal_Scorch', tex.get('T_FX_Scorch'), (1.0, 1.0, 1.0))
-    want = ['M_PD_FX_Add', 'M_PD_FX_Trans', 'M_PD_Decal_Hole', 'M_PD_Decal_Scorch']
+    # Niagara sprite materials: big fire and smoke puffs for the MOAB blast, hot streak sparks and small
+    # dust puffs for bullet hits. Grow = sprite enlargement in cm (see build_particle_material).
+    build_particle_material('M_PD_Particle_Fire_Burst', tex.get('T_FX_ParticleFire'), True, 5.0, 1.0, 0.0, grow=300.0)
+    build_particle_material('M_PD_Particle_Smoke_Burst', tex.get('T_FX_ParticleSmoke'), False, 1.0, 0.75, 90.0, grow=360.0)
+    build_particle_material('M_PD_Particle_Spark_Hit', tex.get('T_FX_ParticleSpark'), True, 14.0, 1.0, 0.0, grow=20.0)
+    build_particle_material('M_PD_Particle_Dust_Hit', tex.get('T_FX_ParticleSmoke'), False, 1.15, 0.62, 45.0, grow=38.0)
+    want = ['M_PD_FX_Add', 'M_PD_FX_Trans', 'M_PD_Decal_Hole', 'M_PD_Decal_Scorch',
+            'M_PD_Particle_Fire_Burst', 'M_PD_Particle_Smoke_Burst',
+            'M_PD_Particle_Spark_Hit', 'M_PD_Particle_Dust_Hit']
     missing = [n for n in want if not EAL.does_asset_exist(MAT_PATH + '/' + n)]
     log('missing:', missing if missing else 'none')
-    log('STATUS', 'OK' if (not missing and len(tex) == 2) else 'PARTIAL')
+    log('STATUS', 'OK' if (not missing and len(tex) == 5) else 'PARTIAL')
 
 
 try:

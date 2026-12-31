@@ -4,7 +4,8 @@ Writes 44.1 kHz, 16-bit mono WAVs to Tools/audio_src/SW_<Name>.wav, one per Soun
 under /Game/PD/Audio. Gunfire has one layered gunshot wave per weapon sound class:
 GunfirePistol, GunfireMagnum, GunfireSMG, GunfireShotgun, GunfireRifle, GunfireLMG,
 GunfireSniper, GunfireLauncher. Bullet impacts (ImpactWall, ImpactFlesh) and the night background
-loop (AmbientNight) are direct waves too. The other waves (Footstep, Land, ShellCasing, Reload,
+loops (AmbientNight, AmbientAir) are direct waves too. AmbientAir is the procedural open-air noise loop
+played on every map; AmbientNight adds city night air on the night maps. The other waves (Footstep, Land, ShellCasing, Reload,
 Slide, Mantle, HeadshotChime, CarEngine, PlaneEngine) are unchanged in name. Run
 Tools/pd_audio_import.py afterwards to import them over the existing waves; the existing
 SoundCues (SC_*) keep pointing at the same wave paths.
@@ -392,6 +393,18 @@ def ambient_night():
     return hum + traffic + wind
 
 
+def ambient_air():
+    """Loopable open-air noise: soft wind, low room rumble and a faint airy hiss (4.0 s seamless loop)."""
+    n = int(SR * 4.0)
+    t = t_axis(n)
+    rng = np.random.default_rng(173)
+    wind = periodic_noise(rng, t, 22, 120.0, 700.0, 0.8) * 0.9
+    wind *= 0.70 + 0.30 * np.sin(2.0 * np.pi * 0.25 * t)
+    rumble = periodic_noise(rng, t, 14, 35.0, 140.0, 0.5) * 0.55
+    hiss = periodic_noise(rng, t, 20, 1400.0, 3600.0, 0.9) * 0.16
+    return wind + rumble + hiss
+
+
 SOUNDS = {
     'GunfirePistol': make_gunshot('Pistol'),
     'GunfireMagnum': make_gunshot('Magnum'),
@@ -413,6 +426,7 @@ SOUNDS = {
     'ImpactWall': impact_wall,
     'ImpactFlesh': impact_flesh,
     'AmbientNight': ambient_night,
+    'AmbientAir': ambient_air,
 }
 
 
@@ -446,7 +460,7 @@ def write_wav(path, sig):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     print('%-16s %8s %8s %8s' % ('sound', 'dur_s', 'peak', 'rms_dB'))
-    loop_names = ('CarEngine', 'PlaneEngine', 'AmbientNight')
+    loop_names = ('CarEngine', 'PlaneEngine', 'AmbientNight', 'AmbientAir')
     for name, fn in SOUNDS.items():
         # Loops must not fade to zero at the ends: a fade makes a click at the loop point.
         sig = finish(fn(), fade=name not in loop_names)

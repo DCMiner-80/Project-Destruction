@@ -26,7 +26,7 @@ GUNFIRE_NAMES = ['GunfirePistol', 'GunfireMagnum', 'GunfireSMG', 'GunfireShotgun
 # Bullet impact waves: imported as SoundWaves only (no SoundCue), loaded by the C++ audio manager.
 EXTRA_NAMES = ['ImpactWall', 'ImpactFlesh']
 # Looping background waves: imported as SoundWaves only (no SoundCue), looping flag set.
-LOOP_NAMES = ['CarEngine', 'PlaneEngine', 'AmbientNight']
+LOOP_NAMES = ['CarEngine', 'PlaneEngine', 'AmbientNight', 'AmbientAir']
 
 LINES = []
 T0 = time.time()

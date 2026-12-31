@@ -39,6 +39,12 @@ namespace FPDFX
 	/** Explosion visual scaled by Radius (cm): fireball, sparks, smoke column, flash light, debris for large blasts. */
 	void SpawnExplosion(UWorld* World, const FVector& Location, float Radius, const FLinearColor& Color = FLinearColor(1.f, 0.55f, 0.16f, 1.f));
 
+	/** GPU (Niagara) particle burst for the MOAB blast at Location, scaled by Radius (cm). */
+	void SpawnMOABParticles(UWorld* World, const FVector& Location, float Radius);
+
+	/** GPU (Niagara) spark burst and dust puffs for a bullet hit at Location, thrown out along Normal. Scale 1 = rifle hit. */
+	void SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale = 1.f);
+
 	/** Dark scorch decal on a surface. Radius is the decal half-size in cm. */
 	void SpawnScorch(UWorld* World, const FVector& Location, const FVector& Normal, float Radius);
 

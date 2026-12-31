@@ -3,6 +3,8 @@
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
 #include "Engine/TimerHandle.h"
+#include "Math/RandomStream.h"
+#include "Styling/SlateBrush.h"
 #include "PDCoreTypes.h"
 #include "PDHUDWidget.generated.h"
 
@@ -10,6 +12,7 @@ class APDCharacter;
 class UPDWeaponComponent;
 class UPDHealthComponent;
 class UPDEquipmentComponent;
+class UTexture2D;
 
 /** One recent hit for the directional damage arcs (plain C++ data, not reflected). */
 struct FPDDamageArc
@@ -135,6 +138,12 @@ private:
 	/** 0.05 s fast repaint tick while a damage arc, a score popup or the combo bar is visible: drops expired arcs and repaints. */
 	void UpdateDamageArcs();
 
+	/** Builds the tileable procedural noise texture used for the screen grain overlay (once). */
+	void BuildGrainTexture();
+
+	/** Moves the grain offset to a new random position and repaints the HUD. Runs on the grain timer. */
+	void AdvanceGrain();
+
 	/** Adds dynamic delegate bindings to the cached weak component pointers. */
 	void BindDelegates();
 
@@ -178,6 +187,22 @@ private:
 
 	/** One-shot timer that removes the hit marker. */
 	FTimerHandle HitMarkerTimerHandle;
+
+	/** Repeating timer that moves the procedural screen grain and repaints the HUD. */
+	FTimerHandle GrainTimerHandle;
+
+	/** Runtime procedural noise texture for the screen grain overlay (no asset). */
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> GrainTexture;
+
+	/** Slate brush that draws GrainTexture as full-screen grain tiles. */
+	FSlateBrush GrainBrush;
+
+	/** Current grain tile offset in Slate units (0..grain tile size). */
+	FVector2f GrainOffset = FVector2f::ZeroVector;
+
+	/** Random stream for the grain tile offset. */
+	FRandomStream GrainStream;
 
 	/** Repeating 0.25 s timer that repaints the HUD (MOAB cooldown countdown). */
 	FTimerHandle RefreshTimerHandle;

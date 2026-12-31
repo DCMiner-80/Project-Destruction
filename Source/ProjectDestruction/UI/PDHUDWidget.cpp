@@ -4,6 +4,7 @@
 #include "Brushes/SlateColorBrush.h"
 #include "Combat/PDEquipmentComponent.h"
 #include "Combat/PDHealthComponent.h"
+#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
@@ -43,6 +44,13 @@ namespace
 
 	/** Health percent below which the low-health beep plays. */
 	constexpr float LowHealthBeepPercent = 0.35f;
+
+	/** Procedural screen grain: texture and drawn tile size (pixels), alpha, repaint interval. */
+	constexpr int32 GrainTextureSize = 256;
+	constexpr int32 GrainLatticeCells = 8;
+	constexpr float GrainTileSize = 256.f;
+	constexpr float GrainAlpha = 0.06f;
+	constexpr float GrainUpdateInterval = 0.08f;
 
 	const FLinearColor HUDColorCombo(1.f, 0.84f, 0.25f, 0.98f);
 	const FLinearColor HUDColorPopupProp(0.92f, 0.94f, 0.98f, 0.98f);
@@ -114,9 +122,12 @@ APDCharacter* UPDHUDWidget::GetBoundCharacter() const
 void UPDHUDWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
+	BuildGrainTexture();
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().SetTimer(RefreshTimerHandle, FTimerDelegate::CreateUObject(this, &UPDHUDWidget::RefreshTimedHUD), HUDRefreshInterval, true);
+		GrainStream.Initialize(static_cast<int32>(FPlatformTime::Cycles()) | 1);
+		World->GetTimerManager().SetTimer(GrainTimerHandle, FTimerDelegate::CreateUObject(this, &UPDHUDWidget::AdvanceGrain), GrainUpdateInterval, true);
 	}
 }
 
@@ -125,6 +136,7 @@ void UPDHUDWidget::NativeDestruct()
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(RefreshTimerHandle);
+		World->GetTimerManager().ClearTimer(GrainTimerHandle);
 	}
 	UnbindFromCharacter();
 	Super::NativeDestruct();
@@ -225,6 +237,93 @@ void UPDHUDWidget::UpdateDamageArcs()
 	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
+// ------------------------------------------------------------------ Procedural screen grain
+
+void UPDHUDWidget::BuildGrainTexture()
+{
+	if (GrainTexture != nullptr)
+	{
+		return;
+	}
+
+	// Tileable lattice noise (smooth steps, wrapped edges) plus white grain, generated at runtime.
+	const int32 Cells = GrainLatticeCells;
+	FRandomStream NoiseStream(20261231);
+	TArray<float> Lattice;
+	Lattice.SetNumUninitialized(Cells * Cells);
+	for (float& Value : Lattice)
+	{
+		Value = NoiseStream.FRandRange(-1.f, 1.f);
+	}
+
+	auto Smooth = [](float T) { return T * T * (3.f - 2.f * T); };
+	auto LatticeAt = [&Lattice, Cells](int32 X, int32 Y)
+	{
+		return Lattice[((Y % Cells + Cells) % Cells) * Cells + ((X % Cells + Cells) % Cells)];
+	};
+	auto ValueNoise = [&LatticeAt, Cells, &Smooth](float U, float V)
+	{
+		const float FX = U * Cells;
+		const float FY = V * Cells;
+		const int32 X0 = FMath::FloorToInt(FX);
+		const int32 Y0 = FMath::FloorToInt(FY);
+		const float TX = Smooth(FX - X0);
+		const float TY = Smooth(FY - Y0);
+		const float A = FMath::Lerp(LatticeAt(X0, Y0), LatticeAt(X0 + 1, Y0), TX);
+		const float B = FMath::Lerp(LatticeAt(X0, Y0 + 1), LatticeAt(X0 + 1, Y0 + 1), TX);
+		return FMath::Lerp(A, B, TY);
+	};
+
+	UTexture2D* Texture = UTexture2D::CreateTransient(GrainTextureSize, GrainTextureSize, PF_B8G8R8A8);
+	if (Texture == nullptr || Texture->GetPlatformData() == nullptr || Texture->GetPlatformData()->Mips.Num() == 0)
+	{
+		return;
+	}
+	Texture->Filter = TF_Bilinear;
+	Texture->SRGB = true;
+	Texture->NeverStream = true;
+
+	FTexture2DMipMap& Mip = Texture->GetPlatformData()->Mips[0];
+	uint8* Data = static_cast<uint8*>(Mip.BulkData.Lock(LOCK_READ_WRITE));
+	if (Data == nullptr)
+	{
+		return;
+	}
+	for (int32 Y = 0; Y < GrainTextureSize; ++Y)
+	{
+		for (int32 X = 0; X < GrainTextureSize; ++X)
+		{
+			const float U = static_cast<float>(X) / GrainTextureSize;
+			const float V = static_cast<float>(Y) / GrainTextureSize;
+			// Two lattice octaves (soft cloud) plus per-pixel white grain.
+			const float Cloud = 0.5f * ValueNoise(U, V) + 0.5f * ValueNoise(U * 2.f + 0.37f, V * 2.f + 0.61f);
+			const float White = NoiseStream.FRandRange(-1.f, 1.f);
+			const uint8 Level = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((0.5f + 0.24f * Cloud + 0.36f * White) * 255.f), 0, 255));
+			const int32 Offset = (Y * GrainTextureSize + X) * 4;
+			Data[Offset + 0] = Level;
+			Data[Offset + 1] = Level;
+			Data[Offset + 2] = Level;
+			Data[Offset + 3] = 255;
+		}
+	}
+	Mip.BulkData.Unlock();
+	Texture->UpdateResource();
+
+	GrainTexture = Texture;
+	GrainBrush.SetResourceObject(GrainTexture);
+	GrainBrush.ImageSize = FVector2f(static_cast<float>(GrainTextureSize), static_cast<float>(GrainTextureSize));
+	GrainBrush.DrawAs = ESlateBrushDrawType::Image;
+	GrainBrush.Tiling = ESlateBrushTileType::NoTile;
+	UE_LOG(LogPD, Log, TEXT("PDHUDWidget: procedural grain texture built %dx%d."), GrainTextureSize, GrainTextureSize);
+}
+
+void UPDHUDWidget::AdvanceGrain()
+{
+	GrainOffset.X = GrainStream.FRandRange(0.f, GrainTileSize);
+	GrainOffset.Y = GrainStream.FRandRange(0.f, GrainTileSize);
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
 // ------------------------------------------------------------------ Native HUD drawing
 
 int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
@@ -288,6 +387,19 @@ int32 UPDHUDWidget::NativePaint(const FPaintArgs& Args, const FGeometry& Allotte
 		Points.Add(B);
 		FSlateDrawElement::MakeLines(OutDrawElements, ContentLayer + 2 + PaintLayerOffset, AllottedGeometry.ToPaintGeometry(), MoveTemp(Points), ESlateDrawEffect::None, Color, true, Thickness);
 	};
+
+	// ---- Procedural film grain: tiles of the runtime noise texture cover the screen under the HUD marks ----
+	if (GrainTexture != nullptr && GrainBrush.GetResourceObject() != nullptr)
+	{
+		const FLinearColor GrainColor(1.f, 1.f, 1.f, GrainAlpha);
+		for (float TileY = -GrainOffset.Y; TileY < LocalSize.Y; TileY += GrainTileSize)
+		{
+			for (float TileX = -GrainOffset.X; TileX < LocalSize.X; TileX += GrainTileSize)
+			{
+				FSlateDrawElement::MakeBox(OutDrawElements, ContentLayer + 1 + PaintLayerOffset, MakeRect(TileX, TileY, GrainTileSize, GrainTileSize), &GrainBrush, ESlateDrawEffect::None, GrainColor);
+			}
+		}
+	}
 
 	const FVector2f Center(LocalSize.X * 0.5f, LocalSize.Y * 0.5f);
 	const FSlateFontInfo SmallFont = FCoreStyle::GetDefaultFontStyle("Bold", FMath::RoundToInt(16.f * UIScale));

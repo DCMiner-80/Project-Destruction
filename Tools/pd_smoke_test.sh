@@ -5,7 +5,7 @@
 # melee Rusher session, a UI test session (HUD, pause menu, stats page and end screen screenshots) and a
 # map switch session (the Map row loads PD_ManhattanNight), a start screen session (?Start=1) and a
 # Hold Zone session (?Mode=2).
-# 82 checks in total (27 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 6 map, 2 start, 3 zone).
+# 91 checks in total (34 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 8 map, 2 start, 3 zone).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
@@ -56,6 +56,9 @@ check_not() {
 
 echo "Log: $LOG ($(wc -l < "$LOG" 2>/dev/null || echo 0) lines, ran ${waited}s)"
 check     "HUD painting"            "PDHUDWidget native paint active"
+check     "procedural screen grain" "PDHUDWidget: procedural grain texture built 256x256"
+check     "ambient noise on all maps" "PDGameMode: ambient noise started on PD_BattleMap"
+check     "tone mapping and grade"   "PDPostProcess: tone mapping and color grade applied on PD_BattleMap \\(grade=day"
 check     "weapons test all 17"     "PDGameMode: WeaponsTest done, fired all 17 slots"
 check     "weapon 17/17 equipped"   "PDWeapon equipped .* \[17/17\]"
 check     "bullets hit"             "PDBullet: hit "
@@ -63,6 +66,14 @@ check     "hit zones and falloff"   "PDBullet: hit .* zone=(head|torso|limb|none
 check     "gunshots per sound class" "PDAudio: gunfire class=[0-7] firstPerson=[01]"
 check     "sound cue table loaded"  "PDAudio: default cue table entries=21"
 check     "start weapon unlocked"   "PDGameMode: start weapon slot=[0-9]+ \\(([3-9]|1[0-7])/17 unlocked\\)"
+check     "impact particles on GPU"  "PDFX: impact particles emitter 0 sim=GPU"
+check     "impact particles spawned"  "PDFX: impact GPU particles spawned"
+check     "impact dust on GPU"        "PDFX: impact dust particles emitter 1 sim=GPU"
+check     "impact dust spawned"       "PDFX: impact dust GPU particles spawned"
+check     "MOAB particles on GPU"     "PDFX: MOAB particles emitter 0 sim=GPU"
+check     "MOAB particles spawned"    "PDFX: MOAB GPU particles spawned"
+check     "MOAB smoke on GPU"         "PDFX: MOAB smoke particles emitter 1 sim=GPU"
+check     "MOAB smoke spawned"        "PDFX: MOAB smoke GPU particles spawned"
 check     "explosive bullet"        "PDBullet: explosive hit"
 check     "bots seek player"        "PDBotAIController: .* seeking player"
 check     "bots fire"               "BTTask_PDFireAtTarget: .* fired a bullet"
@@ -352,6 +363,8 @@ check     "map test selects Manhattan" "PDMapTest: map selection 1 \(Manhattan N
 check     "map switch loads new map"   "PDMatch: loading map PD_ManhattanNight" "$MAPLOG"
 check     "new map game mode starts"   "APDGameMode: init done, map=PD_ManhattanNight" "$MAPLOG"
 check     "night ambient on new map"   "PDGameMode: night ambient started on PD_ManhattanNight" "$MAPLOG"
+check     "ambient noise on new map"   "PDGameMode: ambient noise started on PD_ManhattanNight" "$MAPLOG"
+check     "night grade on new map"    "PDPostProcess: tone mapping and color grade applied on PD_ManhattanNight \\(grade=night" "$MAPLOG"
 TOTAL=$((TOTAL + 1))
 if [ "$mpkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$MAPLOG"; then
   echo "PASS  map run exits by AutoQuit"; PASSED=$((PASSED + 1))

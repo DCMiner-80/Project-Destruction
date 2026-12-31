@@ -291,6 +291,8 @@ void APDMOAB::Explode(const FVector& GroundPoint, const FVector& GroundNormal, c
 
 	// 3. Presentation: fireball, smoke, flash, debris, big scorch mark on the ground.
 	FPDFX::SpawnExplosion(World, Center + Normal * 60.f, Radius, FLinearColor(1.f, 0.52f, 0.16f, 1.f));
+	// GPU particle burst for the MOAB blast, scaled with the blast radius.
+	FPDFX::SpawnMOABParticles(World, Center + Normal * 80.f, Radius);
 	FPDFX::SpawnScorch(World, GroundPoint + Normal * 2.f, Normal, Radius * 0.5f);
 	FPDFX::ShakeLocalPlayers(World, Center, Radius * 1.6f, 9.f);
 

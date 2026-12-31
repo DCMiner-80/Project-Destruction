@@ -14,6 +14,11 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "Movement/PDCharacter.h"
+#include "NiagaraComponent.h"
+#include "NiagaraEmitter.h"
+#include "NiagaraEmitterHandle.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
 #include "ProjectDestruction.h"
 #include "Sound/SoundAttenuation.h"
 #include "Sound/SoundWave.h"
@@ -37,6 +42,49 @@ namespace
 	// Global cap on live physics debris chunks and how long each one stays.
 	constexpr int32 DebrisMaxActors = 24;
 	constexpr float DebrisLifeSeconds = 14.f;
+
+	// Niagara GPU particle systems (engine template copies made by Tools/pd_fx_particles.py).
+	const TCHAR* const MOABParticlesPath = TEXT("/Game/PD/FX/NS_PD_MOABBurst.NS_PD_MOABBurst");
+	const TCHAR* const MOABSmokePath = TEXT("/Game/PD/FX/NS_PD_MOABSmoke.NS_PD_MOABSmoke");
+	const TCHAR* const ImpactParticlesPath = TEXT("/Game/PD/FX/NS_PD_ImpactBurst.NS_PD_ImpactBurst");
+	const TCHAR* const ImpactSmokePath = TEXT("/Game/PD/FX/NS_PD_ImpactSmoke.NS_PD_ImpactSmoke");
+	// The engine burst systems are small (about 25 cm of fire at scale 1): scale them up to the blast and hit sizes.
+	constexpr float MOABParticlesScaleDivisor = 95.f;
+	constexpr float ImpactParticlesBaseScale = 1.1f;
+	constexpr float ImpactSmokeBaseScale = 0.9f;
+
+	/** One-time cache for a Niagara system, loaded on first use. */
+	struct FParticleSystemCache
+	{
+		TStrongObjectPtr<UNiagaraSystem> System;
+		bool bTried = false;
+	};
+
+	/** Loads a Niagara system once and logs the simulation target of each emitter (GPU or CPU). */
+	UNiagaraSystem* LoadParticleSystem(FParticleSystemCache& Cache, const TCHAR* AssetPath, const TCHAR* Label)
+	{
+		if (!Cache.bTried)
+		{
+			Cache.bTried = true;
+			Cache.System.Reset(LoadObject<UNiagaraSystem>(nullptr, AssetPath));
+			if (!Cache.System.IsValid())
+			{
+				UE_LOG(LogPD, Warning, TEXT("PDFX: GPU particle system missing: %s"), AssetPath);
+				return nullptr;
+			}
+#if WITH_EDITOR
+			const TArray<FNiagaraEmitterHandle>& Handles = Cache.System->GetEmitterHandles();
+			UE_LOG(LogPD, Log, TEXT("PDFX: %s system loaded (%s), emitters=%d"), Label, AssetPath, Handles.Num());
+			for (int32 Index = 0; Index < Handles.Num(); ++Index)
+			{
+				const FVersionedNiagaraEmitterData* EmitterData = Handles[Index].GetEmitterData();
+				const bool bGpuSim = EmitterData != nullptr && EmitterData->SimTarget == ENiagaraSimTarget::GPUComputeSim;
+				UE_LOG(LogPD, Log, TEXT("PDFX: %s emitter %d sim=%s enabled=%d"), Label, Index, bGpuSim ? TEXT("GPU") : TEXT("CPU"), Handles[Index].GetIsEnabled() ? 1 : 0);
+			}
+#endif
+		}
+		return Cache.System.Get();
+	}
 }
 
 UMaterialInterface* FPDFX::LoadAddMaterial()
@@ -139,6 +187,9 @@ void FPDFX::SpawnImpact(UWorld* World, const FVector& Location, const FVector& N
 		FX->SetupImpact(Normal, SparkColor, Scale);
 	}
 
+	// GPU spark burst thrown out of the surface along the hit normal.
+	SpawnImpactParticles(World, Location, N, Scale);
+
 	if (bSpawnDecal)
 	{
 		if (UMaterialInterface* HoleBase = LoadHoleDecalMaterial())
@@ -197,6 +248,73 @@ void FPDFX::SpawnExplosion(UWorld* World, const FVector& Location, float Radius,
 	{
 		const float Volume = FMath::Clamp(SafeRadius / 700.f, 0.45f, 1.8f);
 		UGameplayStatics::PlaySoundAtLocation(World, ExplosionWave.Get(), Location, FRotator::ZeroRotator, Volume, FMath::FRandRange(0.92f, 1.06f), 0.f, ExplosionAttenuation.Get());
+	}
+}
+
+void FPDFX::SpawnMOABParticles(UWorld* World, const FVector& Location, float Radius)
+{
+	if (!World)
+	{
+		return;
+	}
+	static FParticleSystemCache BurstCache;
+	UNiagaraSystem* Loaded = LoadParticleSystem(BurstCache, MOABParticlesPath, TEXT("MOAB particles"));
+	if (Loaded == nullptr)
+	{
+		return;
+	}
+	const float FinalScale = FMath::Clamp(Radius / MOABParticlesScaleDivisor, 1.f, 24.f);
+	const FRotator Rotation(0.f, FMath::FRandRange(0.f, 360.f), 0.f);
+	UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Loaded, Location, Rotation, FVector(FinalScale), true, true, ENCPoolMethod::AutoRelease, true);
+	UE_LOG(LogPD, Log, TEXT("PDFX: MOAB GPU particles spawned at (%.0f,%.0f,%.0f) radius=%.0f scale=%.2f%s"), Location.X, Location.Y, Location.Z, Radius, FinalScale, Component ? TEXT("") : TEXT(" (null component)"));
+
+	// Lingering smoke cloud: three offset layers of the radial smoke burst, spread over the blast area.
+	static FParticleSystemCache SmokeCache;
+	if (UNiagaraSystem* Smoke = LoadParticleSystem(SmokeCache, MOABSmokePath, TEXT("MOAB smoke particles")))
+	{
+		const float BaseSmokeScale = FMath::Clamp(Radius / 330.f, 2.f, 9.f);
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			const FVector Offset(FMath::FRandRange(-160.f, 160.f), FMath::FRandRange(-160.f, 160.f), 70.f + Index * 110.f);
+			const FRotator SmokeRotation(0.f, FMath::FRandRange(0.f, 360.f), 0.f);
+			UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Smoke, Location + Offset, SmokeRotation, FVector(BaseSmokeScale + Index * 0.6f), true, true, ENCPoolMethod::AutoRelease, true);
+		}
+		UE_LOG(LogPD, Log, TEXT("PDFX: MOAB smoke GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f"), Location.X, Location.Y, Location.Z, BaseSmokeScale);
+	}
+}
+
+void FPDFX::SpawnImpactParticles(UWorld* World, const FVector& Location, const FVector& Normal, float Scale)
+{
+	if (!World)
+	{
+		return;
+	}
+	const FVector N = Normal.IsNearlyZero() ? FVector::UpVector : Normal.GetSafeNormal();
+	const float BaseScale = FMath::Clamp(Scale, 0.3f, 3.f);
+
+	// Spark burst thrown out of the surface along the hit normal, random roll around it.
+	static FParticleSystemCache SparkCache;
+	if (UNiagaraSystem* Spark = LoadParticleSystem(SparkCache, ImpactParticlesPath, TEXT("impact particles")))
+	{
+		const float SparkScale = BaseScale * ImpactParticlesBaseScale * 0.9f;
+		const FRotator SparkRotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+		const FVector SparkOffset(FMath::FRandRange(-6.f, 6.f), FMath::FRandRange(-6.f, 6.f), FMath::FRandRange(-6.f, 6.f));
+		UNiagaraComponent* Component = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Spark, Location + N * 2.f + SparkOffset, SparkRotation, FVector(SparkScale), true, true, ENCPoolMethod::AutoRelease, true);
+		UE_LOG(LogPD, Verbose, TEXT("PDFX: impact GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, SparkScale, Component ? TEXT("") : TEXT(" (null component)"));
+	}
+
+	// Soft dust puffs thrown off the surface with the sparks (the radial template emits few sprites, so two rotated copies).
+	static FParticleSystemCache DustCache;
+	if (UNiagaraSystem* Dust = LoadParticleSystem(DustCache, ImpactSmokePath, TEXT("impact dust particles")))
+	{
+		for (int32 Index = 0; Index < 2; ++Index)
+		{
+			const float DustScale = BaseScale * ImpactSmokeBaseScale * (0.85f + 0.3f * Index);
+			const FRotator DustRotation(N.Rotation().Pitch, N.Rotation().Yaw, FMath::FRandRange(0.f, 360.f));
+			const FVector DustOffset(FMath::FRandRange(-10.f, 10.f), FMath::FRandRange(-10.f, 10.f), FMath::FRandRange(-10.f, 10.f));
+			UNiagaraComponent* DustComponent = UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Dust, Location + N * 3.f + DustOffset, DustRotation, FVector(DustScale), true, true, ENCPoolMethod::AutoRelease, true);
+			UE_LOG(LogPD, Verbose, TEXT("PDFX: impact dust GPU particles spawned at (%.0f,%.0f,%.0f) scale=%.2f%s"), Location.X, Location.Y, Location.Z, DustScale, DustComponent ? TEXT("") : TEXT(" (null component)"));
+		}
 	}
 }
 

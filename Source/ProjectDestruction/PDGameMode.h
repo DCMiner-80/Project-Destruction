@@ -437,6 +437,9 @@ private:
 	/** Picks the zone center for the current map (a bot start on the floor, else the player start) and logs it. */
 	void PickZoneCenter();
 
+	/** Starts the looping procedural open-air noise wave on every map. */
+	void StartAmbientNoise();
+
 	/** Starts the looping night background wave on night maps (map name contains "Night"). */
 	void StartNightAmbient();
 
@@ -514,6 +517,8 @@ private:
 	bool bStartMenuWanted = false;
 	UPROPERTY(Transient)
 	TObjectPtr<UAudioComponent> AmbientAudio;
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> AmbientAirAudio;
 
 	// Hold-the-zone objective state.
 	FVector ZoneCenter = FVector::ZeroVector;

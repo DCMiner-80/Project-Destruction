@@ -24,7 +24,8 @@ public class ProjectDestruction : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"RenderCore",
-			"PhysicsCore"
+			"PhysicsCore",
+			"Niagara"
 		});
 
 		// Allows includes such as "Movement/PDCharacter.h" from any module folder.
