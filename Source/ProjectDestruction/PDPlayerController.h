@@ -79,7 +79,10 @@ public:
 	bool IsStatsPageOpen() const { return bStatsPageOpen; }
 
 	/** Number of pause menu rows. */
-	static constexpr int32 PauseMenuRowCount = 15;
+	static constexpr int32 PauseMenuRowCount = 16;
+
+	/** Test hook for ?MapTest=1: selects the Map row index without saving, logs PDMapTest and restarts through the menu restart path (TravelOptions go to the next map load; empty = none). */
+	void RestartWithMapForTest(int32 Index, const FString& TravelOptions);
 
 	/** Number of rebindable actions (Vehicle, MOAB, Frag, Sticky, Prone, Dive, Slide, Reload). */
 	static constexpr int32 KeyBindingCount = 8;
@@ -218,6 +221,12 @@ private:
 	/** Saves the video settings to GameUserSettings.ini [PD.Video]. */
 	void SaveVideoOptions() const;
 
+	/** Loads the selected map index from GameUserSettings.ini [PD.Game] Map. */
+	void LoadMapSelection();
+
+	/** Saves the selected map index to GameUserSettings.ini [PD.Game] Map. */
+	void SaveMapSelection() const;
+
 	/** True for rows that act on Enter / click instead of changing a value. */
 	bool IsPauseActionRow(int32 Row) const;
 
@@ -230,6 +239,12 @@ private:
 	float MasterVolume = 1.f;
 	int32 RenderScalePercent = 100;
 	int32 FpsCapIndex = 0;
+
+	/** Map (next match) row: index into the map list in the .cpp file. */
+	int32 SelectedMapIndex = 0;
+
+	/** Level URL options for the next map load (only set by the map test hook). */
+	FString PendingTravelOptions;
 
 	/** Rebindable keys (8 entries, see KeyBindingCount). */
 	TArray<FPDKeyBinding> KeyBindings;

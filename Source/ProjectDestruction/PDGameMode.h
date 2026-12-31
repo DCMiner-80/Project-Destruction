@@ -423,6 +423,9 @@ private:
 	/** ?ReviewTest=1: checks that Restart from the pause menu closes everything, a destroyed vehicle scores 250 once, and key rebinding works. Logs PDReview: SELFTEST PASS/FAIL. */
 	void UpdateReviewTest(float DeltaSeconds);
 
+	/** ?MapTest=1: selects Manhattan Night in the pause menu Map row at 2.5 s and restarts, to check the map load path. */
+	void UpdateMapTest(float DeltaSeconds);
+
 	/** Difficulty index 0..2 of the current Difficulty setting. */
 	int32 GetDifficultySlot() const { return FMath::Clamp(static_cast<int32>(Difficulty), 0, 2); }
 
@@ -488,6 +491,11 @@ private:
 	bool bReviewScoreOk = false;
 	bool bReviewRebindOk = false;
 	bool bReviewControlsOk = false;
+
+	// ?MapTest=1 state.
+	bool bMapTestEnabled = false;
+	bool bMapTestDone = false;
+	float MapTestTime = 0.f;
 
 	// Cached save data (UPDGameSave).
 	int32 BestKillsByDifficulty[3] = { 0, 0, 0 };

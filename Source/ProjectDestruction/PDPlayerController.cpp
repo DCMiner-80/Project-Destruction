@@ -27,6 +27,8 @@ namespace
 	const TCHAR* PDVideoSection = TEXT("PD.Video");
 	const TCHAR* PDRenderScaleKey = TEXT("RenderScale");
 	const TCHAR* PDFpsLimitKey = TEXT("FPSLimit");
+	const TCHAR* PDGameSection = TEXT("PD.Game");
+	const TCHAR* PDMapKey = TEXT("Map");
 	constexpr int32 PDMinRenderScale = 50;
 	constexpr int32 PDMaxRenderScale = 100;
 	constexpr int32 PDRenderScaleStep = 10;
@@ -58,15 +60,35 @@ namespace
 		PDRowRenderScale = 5,
 		PDRowFpsCap = 6,
 		PDRowGameMode = 7,
-		PDRowBots = 8,
-		PDRowDifficulty = 9,
-		PDRowDeveloperMode = 10,
-		PDRowControls = 11,
-		PDRowStats = 12,
-		PDRowRestart = 13,
-		PDRowQuit = 14,
-		PDRowCount = 15
+		PDRowMap = 8,
+		PDRowBots = 9,
+		PDRowDifficulty = 10,
+		PDRowDeveloperMode = 11,
+		PDRowControls = 12,
+		PDRowStats = 13,
+		PDRowRestart = 14,
+		PDRowQuit = 15,
+		PDRowCount = 16
 	};
+
+	/** Playable maps for the Map (next match) row: asset name and menu label. */
+	struct FPDMapChoice
+	{
+		const TCHAR* AssetName;
+		const TCHAR* Label;
+	};
+	const FPDMapChoice PDMapChoices[] = {
+		{ TEXT("PD_BattleMap"), TEXT("Battle Street") },
+		{ TEXT("PD_ManhattanNight"), TEXT("Manhattan Night") },
+		{ TEXT("PD_HarborNight"), TEXT("Harbor Night") }
+	};
+	constexpr int32 PDMapChoiceCount = UE_ARRAY_COUNT(PDMapChoices);
+
+	/** Wraps a Map row index into 0..PDMapChoiceCount-1. */
+	int32 WrapMapIndex(int32 Index)
+	{
+		return ((Index % PDMapChoiceCount) + PDMapChoiceCount) % PDMapChoiceCount;
+	}
 
 	/** Rebindable action indices (order matches APDPlayerController::KeyBindings). */
 	enum EPDKeyBinding : int32
@@ -128,6 +150,7 @@ void APDPlayerController::BeginPlay()
 	LoadInputOptions();
 	LoadKeyBindings();
 	LoadVideoOptions();
+	LoadMapSelection();
 	ApplyMasterVolume();
 
 	if (IsLocalController())
@@ -309,6 +332,36 @@ void APDPlayerController::SaveVideoOptions() const
 		GConfig->SetInt(PDVideoSection, PDFpsLimitKey, PDFpsCapOptions[FMath::Clamp(FpsCapIndex, 0, PDFpsCapOptionCount - 1)], GGameUserSettingsIni);
 		GConfig->Flush(false, *GGameUserSettingsIni);
 	}
+}
+
+// ------------------------------------------------------------------ Map (next match)
+
+void APDPlayerController::LoadMapSelection()
+{
+	SelectedMapIndex = 0;
+	int32 LoadedIndex = 0;
+	if (GConfig && GConfig->GetInt(PDGameSection, PDMapKey, LoadedIndex, GGameUserSettingsIni))
+	{
+		SelectedMapIndex = WrapMapIndex(LoadedIndex);
+	}
+	UE_LOG(LogPD, Log, TEXT("PDInput: map selected %s."), PDMapChoices[SelectedMapIndex].AssetName);
+}
+
+void APDPlayerController::SaveMapSelection() const
+{
+	if (GConfig)
+	{
+		GConfig->SetInt(PDGameSection, PDMapKey, SelectedMapIndex, GGameUserSettingsIni);
+		GConfig->Flush(false, *GGameUserSettingsIni);
+	}
+}
+
+void APDPlayerController::RestartWithMapForTest(int32 Index, const FString& TravelOptions)
+{
+	SelectedMapIndex = WrapMapIndex(Index);
+	PendingTravelOptions = TravelOptions;
+	UE_LOG(LogPD, Log, TEXT("PDMapTest: map selection %d (%s), restart requested."), SelectedMapIndex, PDMapChoices[SelectedMapIndex].Label);
+	RestartMatch();
 }
 
 // ------------------------------------------------------------------ Key bindings
@@ -763,6 +816,20 @@ void APDPlayerController::RestartFromMenuForTest()
 	}
 	// Also open the stats page: the restart must reset it together with the menu, the cursor and the pause.
 	bStatsPageOpen = true;
+	// The saved Map (next match) setting may point at another map. The self-test needs the same world
+	// so the remaining test phases keep running: restart on the current map without saving.
+	if (const UWorld* World = GetWorld())
+	{
+		const FString CurrentMap = World->GetMapName();
+		for (int32 Index = 0; Index < PDMapChoiceCount; ++Index)
+		{
+			if (CurrentMap.EndsWith(PDMapChoices[Index].AssetName))
+			{
+				SelectedMapIndex = Index;
+				break;
+			}
+		}
+	}
 	RestartMatch();
 }
 
@@ -849,6 +916,7 @@ void APDPlayerController::RebuildPauseMenuLines()
 		PauseMenuLines.Add(FpsCap > 0 ? FString::Printf(TEXT("FPS Limit: %d"), FpsCap) : FString(TEXT("FPS Limit: Off")));
 	}
 	PauseMenuLines.Add(FString::Printf(TEXT("Game Mode (next match): %s"), (GameMode && GameMode->IsSurvival()) ? TEXT("Survival") : TEXT("Kill Target")));
+	PauseMenuLines.Add(FString::Printf(TEXT("Map (next match): %s"), PDMapChoices[WrapMapIndex(SelectedMapIndex)].Label));
 	PauseMenuLines.Add(FString::Printf(TEXT("Bots (next match): %d"), BotCount));
 	PauseMenuLines.Add(FString::Printf(TEXT("Difficulty: %s"), PDGetDifficultyName(DifficultyIndex)));
 	PauseMenuLines.Add(FString::Printf(TEXT("Developer Mode: %s"), (GameMode && GameMode->IsDeveloperMode()) ? TEXT("On") : TEXT("Off")));
@@ -930,6 +998,14 @@ void APDPlayerController::ChangePauseValue(int32 Direction)
 			GameMode->SetGameModeType(GameMode->IsSurvival() ? EPDGameModeType::KillTarget : EPDGameModeType::Survival);
 		}
 		break;
+	case PDRowMap:
+		if (Direction != 0)
+		{
+			SelectedMapIndex = WrapMapIndex(SelectedMapIndex + Direction);
+			SaveMapSelection();
+			UE_LOG(LogPD, Log, TEXT("PDInput: Map=%s"), PDMapChoices[SelectedMapIndex].AssetName);
+		}
+		break;
 	case PDRowBots:
 		if (GameMode)
 		{
@@ -1000,12 +1076,27 @@ void APDPlayerController::RestartMatch()
 		// Full close: also hides the cursor, drops the stats page and restores the game-only input mode.
 		ClosePauseMenu();
 	}
-	if (UWorld* World = GetWorld())
+	UWorld* World = GetWorld();
+	if (World == nullptr)
 	{
-		if (APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
-		{
-			GameMode->RestartMatch();
-		}
+		return;
+	}
+	// Map (next match) row: load the selected map when it differs from the current map.
+	const FString CurrentMap = World->GetMapName();
+	const FString SelectedMap(PDMapChoices[FMath::Clamp(SelectedMapIndex, 0, PDMapChoiceCount - 1)].AssetName);
+	if (!CurrentMap.EndsWith(SelectedMap))
+	{
+		const FString MapPath = FString::Printf(TEXT("/Game/PD/Maps/%s"), *SelectedMap);
+		const FString TravelOptions = PendingTravelOptions;
+		PendingTravelOptions.Reset();
+		UE_LOG(LogPD, Log, TEXT("PDMatch: loading map %s (was %s)."), *SelectedMap, *CurrentMap);
+		UGameplayStatics::OpenLevel(this, FName(*MapPath), true, TravelOptions);
+		return;
+	}
+	PendingTravelOptions.Reset();
+	if (APDGameMode* GameMode = Cast<APDGameMode>(World->GetAuthGameMode()))
+	{
+		GameMode->RestartMatch();
 	}
 	CreateAndBindHUD();
 	NotifyPauseMenuChanged();

@@ -2,18 +2,20 @@
 # PD smoke test: runs an automated game session on PD_BattleMap and checks the log for key events,
 # then a short match session (kill target 1, test kill at 2 s), a vehicle self-test session, a developer
 # mode self-test session, a showcase bot session, a survival mode session, a RestartTest session, a
-# melee Rusher session and a UI test session (HUD, pause menu, stats page and end screen screenshots).
-# 65 checks in total (23 main, 3 match, 9 vehicle, 5 dev, 4 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review).
+# melee Rusher session, a UI test session (HUD, pause menu, stats page and end screen screenshots) and a
+# map switch session (the Map row loads PD_ManhattanNight).
+# 72 checks in total (23 main, 3 match, 9 vehicle, 5 dev, 6 showcase, 5 survival, 3 restart, 3 melee, 5 ui, 5 review, 5 map).
 # Main run hooks: ?Bots=4 ?WeaponsTest=1 ?StickyTest=1 ?MOAB=8 ?AutoQuit=<sec>.
 # Match run hooks: ?Bots=4 ?Kills=1 ?KillTest=1 ?AutoQuit=10.
 # Vehicle run hooks: ?Bots=4 ?VehicleTest=1 ?AutoQuit=14 (the self-test needs the player pawn, so it runs alone; includes a flat tank cannon shot at a standing dummy and a raised shot with up/down aim).
 # Dev run hooks: ?Bots=2 ?DevTest=1 ?AutoQuit=16 (enables developer mode, checks the M32 Grenade Launcher is equipped, tests damage immunity and infinite ammo, then disables it).
-# Showcase run hooks: ?Bots=0 ?BotShowcase=1 ?AutoQuit=12 (spawns 4 showcase bots, saves two screenshots, removes them).
+# Showcase run hooks: ?Bots=0 ?BotShowcase=1 ?AutoQuit=12 (spawns 4 showcase bots, saves two screenshots, damages bot 0 three times to check the hit visual and saves PDBotDamage.png, removes them).
 # Survival run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?AutoQuit=14 (kill 1 bot at 2 s, wave 1 clears, wave 2 starts after the 3 s break).
 # Restart run hooks: ?Bots=0 ?RestartTest=1 ?AutoQuit=8 (RestartMatch at 2 s must use the saved bot count, not ?Bots=0).
 # Melee run hooks: ?Bots=5 ?AutoQuit=18 (archetype 4 = Rusher: bot 4 reaches the idle player and lands a melee hit).
 # UI run hooks: ?Bots=1 ?Mode=1 ?KillTest=1 ?UITest=1 ?AutoQuit=16 (saves Saved/Screenshots/PDUIHud.png, PDUIMenu.png, PDUIStats.png and PDUIEnd.png, then ends the survival match).
 # Review run hooks: ?Bots=2 ?Mode=0 ?ReviewTest=1 ?AutoQuit=10 (Restart from the pause menu closes menu, stats page, cursor and pause; one blast destroys a vehicle and scores 250 once; Reload R -> T -> R; controls page opens and closes; logs PDReview: SELFTEST PASS/FAIL).
+# Map run hooks: /Game/PD/Maps/PD_BattleMap?Bots=0?MapTest=1?AutoQuit=15 (selects Manhattan Night in the Map row at 2.5 s and restarts; the new map loads with ?AutoQuit=6).
 # Usage: Tools/pd_smoke_test.sh [seconds]   (default 45)
 # Exit code 0 = all checks passed, 1 = at least one check failed.
 set -u
@@ -182,6 +184,8 @@ if kill -0 "$SPID" 2>/dev/null; then kill -9 "$SPID" 2>/dev/null; taskkill //IM 
 
 echo "Showcase log: $SLOG ($(wc -l < "$SLOG" 2>/dev/null || echo 0) lines, ran ${swaited}s)"
 check     "showcase bots spawned"  "PDBotShowcase: spawned [1-9]" "$SLOG"
+check     "bot hit visual"         "PDBotAppearance: hit visual on " "$SLOG"
+check     "bot damage screenshot"  "PDBotShowcase: damage screenshot requested" "$SLOG"
 check     "showcase bots removed"  "PDBotShowcase: showcase bots removed" "$SLOG"
 TOTAL=$((TOTAL + 1))
 if [ "$skilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$SLOG"; then
@@ -322,6 +326,32 @@ else
 fi
 check_not "review run no errors"    "Error: " "$RVLOG"
 
+# Eleventh short run: map switch (the Map row selection loads PD_ManhattanNight through OpenLevel).
+MAP_DUR=15
+MAPLOG="$(cygpath -u "$TEMP")/pd_smoke_map.log"
+rm -f "$MAPLOG"
+MSYS2_ARG_CONV_EXCL='*' "$UE" "$PROJ" \
+  "/Game/PD/Maps/PD_BattleMap?Bots=0?MapTest=1?AutoQuit=$MAP_DUR" \
+  -game -RenderOffscreen -ResX=1280 -ResY=720 -nosplash -unattended \
+  '-LogCmds=LogPD Verbose' -abslog="$(cygpath -w "$MAPLOG")" >/dev/null 2>&1 &
+MPID2=$!
+mpwaited=0
+while kill -0 "$MPID2" 2>/dev/null && [ "$mpwaited" -lt $((MAP_DUR + 60)) ]; do sleep 1; mpwaited=$((mpwaited + 1)); done
+mpkilled=0
+if kill -0 "$MPID2" 2>/dev/null; then kill -9 "$MPID2" 2>/dev/null; taskkill //IM UnrealEditor-Cmd.exe //F >/dev/null 2>&1; mpkilled=1; fi
+
+echo "Map log: $MAPLOG ($(wc -l < "$MAPLOG" 2>/dev/null || echo 0) lines, ran ${mpwaited}s)"
+check     "map test selects Manhattan" "PDMapTest: map selection 1 \(Manhattan Night\), restart requested" "$MAPLOG"
+check     "map switch loads new map"   "PDMatch: loading map PD_ManhattanNight" "$MAPLOG"
+check     "new map game mode starts"   "APDGameMode: init done, map=PD_ManhattanNight" "$MAPLOG"
+TOTAL=$((TOTAL + 1))
+if [ "$mpkilled" -eq 0 ] && grep -Eq "PDGameMode: AutoQuit timer fired" "$MAPLOG"; then
+  echo "PASS  map run exits by AutoQuit"; PASSED=$((PASSED + 1))
+else
+  echo "FAIL  map run exits by AutoQuit"; FAIL=1
+fi
+check_not "map run no errors"       "Error: " "$MAPLOG"
+
 echo "Checks passed: $PASSED/$TOTAL"
 if [ "$FAIL" -eq 0 ]; then
   echo "RESULT: PASS"
@@ -337,5 +367,6 @@ else
   echo "Melee log: $MELEELOG"
   echo "UI log: $UILOG"
   echo "Review log: $RVLOG"
+  echo "Map log: $MAPLOG"
 fi
 exit "$FAIL"

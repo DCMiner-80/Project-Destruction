@@ -255,7 +255,14 @@ void APDGameMode::InitGame(const FString& MapName, const FString& Options, FStri
 		UE_LOG(LogPD, Log, TEXT("APDGameMode: ReviewTest option on, review self-test will run."));
 	}
 
-	UE_LOG(LogPD, Log, TEXT("APDGameMode: init done, developer mode=%d."), bDeveloperMode ? 1 : 0);
+	// Optional map URL option: ?MapTest=1 selects the next map in the pause menu Map row and restarts (test hook).
+	bMapTestEnabled = UGameplayStatics::ParseOption(Options, TEXT("MapTest")) == TEXT("1");
+	if (bMapTestEnabled)
+	{
+		UE_LOG(LogPD, Log, TEXT("APDGameMode: MapTest option on, map switch in 2.5s."));
+	}
+
+	UE_LOG(LogPD, Log, TEXT("APDGameMode: init done, map=%s, developer mode=%d."), *MapName, bDeveloperMode ? 1 : 0);
 }
 
 void APDGameMode::StartPlay()
@@ -388,6 +395,7 @@ void APDGameMode::Tick(float DeltaSeconds)
 	UpdateBotShowcase(DeltaSeconds);
 	UpdateUITest(DeltaSeconds);
 	UpdateReviewTest(DeltaSeconds);
+	UpdateMapTest(DeltaSeconds);
 
 	// Floating score popups: drop the old ones (the HUD repaints when the count changes).
 	if (ScorePopups.Num() > 0)
@@ -1770,7 +1778,7 @@ void APDGameMode::UpdateUITest(float DeltaSeconds)
 
 void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 {
-	if (!bBotShowcaseEnabled || BotShowcasePhase >= 6)
+	if (!bBotShowcaseEnabled || BotShowcasePhase >= 8)
 	{
 		return;
 	}
@@ -1864,13 +1872,52 @@ void APDGameMode::UpdateBotShowcase(float DeltaSeconds)
 		BotShowcasePhase = 5;
 		break;
 	case 5:
-		// Wait until the close-up screenshot is written, then remove the showcase bots so they do not stay in the arena.
-		if (BotShowcaseTime < 0.6f)
+		// Damage test: three hits on the first showcase bot (health 100 -> 25) show the hit flash, scorching and impact marks.
+		if (BotShowcaseTime < 0.5f)
+		{
+			break;
+		}
+		if (ShowcaseBots.Num() > 0 && ShowcaseBots[0].IsValid())
+		{
+			APDCharacter* FrontBot = ShowcaseBots[0].Get();
+			// Aim lower than the close-up: the impact marks are on the chest, so the damage screenshot must show it.
+			const FVector ChestEye = PlayerChar->GetActorLocation() + FVector(0.f, 0.f, 64.f);
+			PC->SetControlRotation(((FrontBot->GetActorLocation() + FVector(0.f, 0.f, 35.f)) - ChestEye).Rotation());
+			if (UPDHealthComponent* BotHealth = FrontBot->FindComponentByClass<UPDHealthComponent>())
+			{
+				const FVector HitFrom = PlayerChar->GetActorLocation();
+				for (int32 Hit = 0; Hit < 3; ++Hit)
+				{
+					BotHealth->ApplyDirectDamage(25.f, HitFrom, nullptr);
+				}
+				UE_LOG(LogPD, Log, TEXT("PDBotShowcase: damaged bot 0 (health %.0f / %.0f)."), BotHealth->GetHealth(), BotHealth->GetMaxHealth());
+			}
+		}
+		BotShowcaseTime = 0.f;
+		BotShowcasePhase = 6;
+		break;
+	case 6:
+		// Short wait: the hit flash lasts 0.26 s, so the screenshot catches the flash, the scorch color and the marks.
+		if (BotShowcaseTime < 0.03f)
+		{
+			break;
+		}
+		{
+			const FString ShotPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Screenshots/PDBotDamage.png"));
+			FScreenshotRequest::RequestScreenshot(ShotPath, false, false);
+			UE_LOG(LogPD, Log, TEXT("PDBotShowcase: damage screenshot requested %s"), *ShotPath);
+		}
+		BotShowcaseTime = 0.f;
+		BotShowcasePhase = 7;
+		break;
+	case 7:
+		// Wait until the damage screenshot is written, then remove the showcase bots so they do not stay in the arena.
+		if (BotShowcaseTime < 0.8f)
 		{
 			break;
 		}
 		DestroyShowcaseBots();
-		BotShowcasePhase = 6;
+		BotShowcasePhase = 8;
 		UE_LOG(LogPD, Log, TEXT("PDBotShowcase: showcase bots removed."));
 		break;
 	default:
@@ -2002,6 +2049,29 @@ void APDGameMode::UpdateReviewTest(float DeltaSeconds)
 		ReviewTestPhase = 5;
 		break;
 	}
+}
+
+// ?MapTest=1: selects Manhattan Night in the pause menu Map row and restarts through the menu restart path;
+// the controller must load that map (PDMatch: loading map PD_ManhattanNight). The new map gets ?AutoQuit=6.
+void APDGameMode::UpdateMapTest(float DeltaSeconds)
+{
+	if (!bMapTestEnabled || bMapTestDone)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	APDPlayerController* PC = World ? Cast<APDPlayerController>(World->GetFirstPlayerController()) : nullptr;
+	if (PC == nullptr)
+	{
+		return;
+	}
+	MapTestTime += DeltaSeconds;
+	if (MapTestTime < 2.5f)
+	{
+		return;
+	}
+	bMapTestDone = true;
+	PC->RestartWithMapForTest(1, TEXT("AutoQuit=6"));
 }
 
 void APDGameMode::LoadStats()
